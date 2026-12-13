@@ -1052,36 +1052,11 @@ private struct HistoryPlot: View, Equatable {
         let gradient = LinearGradient(colors: [color.opacity(compact ? 0.24 : 0.22), color.opacity(0.01)],
                                       startPoint: .top, endPoint: .bottom)
         let stroke = StrokeStyle(lineWidth: compact ? 1.5 : 1.8)
-        let chart = Chart {
-            if #available(macOS 15.0, *) {
-                AreaPlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
-                         series: .value(name, \.segment), stacking: .unstacked)
-                    .foregroundStyle(gradient)
-                LinePlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
-                         series: .value(name, \.segment))
-                    .foregroundStyle(color)
-                    .lineStyle(stroke)
-            } else {
-                ForEach(trace.points) { point in
-                    AreaMark(x: .value(time, point.timestamp), y: .value(name, point.value),
-                             series: .value(name, point.segment), stacking: .unstacked)
-                        .foregroundStyle(gradient)
-                    LineMark(x: .value(time, point.timestamp), y: .value(name, point.value),
-                             series: .value(name, point.segment))
-                        .foregroundStyle(color)
-                        .lineStyle(stroke)
-                }
-            }
-            ForEach(trace.isolatedPoints) { point in
-                PointMark(x: .value(time, point.timestamp), y: .value(name, point.value))
-                    .symbolSize(12)
-                    .foregroundStyle(color)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(name)
-        .accessibilityValue(trace.points.last.map { metric.formatted($0.value) } ?? "—")
-        .accessibilityChartDescriptor(Descriptor(trace: trace, name: name, time: time))
+        let chart = plotChart(time: time, name: name, gradient: gradient, stroke: stroke)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(name)
+            .accessibilityValue(trace.points.last.map { metric.formatted($0.value) } ?? "—")
+            .accessibilityChartDescriptor(Descriptor(trace: trace, name: name, time: time))
 
         if compact {
             chart.chartXAxis(.hidden).chartYAxis(.hidden)
@@ -1100,6 +1075,43 @@ private struct HistoryPlot: View, Equatable {
                 detailed.chartYScale(domain: 0...100)
             } else {
                 detailed
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func plotChart(time: String, name: String, gradient: LinearGradient, stroke: StrokeStyle) -> some View {
+        if #available(macOS 15.0, *) {
+            Chart {
+                AreaPlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
+                         series: .value(name, \.segment), stacking: .unstacked)
+                    .foregroundStyle(gradient)
+                LinePlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
+                         series: .value(name, \.segment))
+                    .foregroundStyle(color)
+                    .lineStyle(stroke)
+                ForEach(trace.isolatedPoints) { point in
+                    PointMark(x: .value(time, point.timestamp), y: .value(name, point.value))
+                        .symbolSize(12)
+                        .foregroundStyle(color)
+                }
+            }
+        } else {
+            Chart {
+                ForEach(trace.points) { point in
+                    AreaMark(x: .value(time, point.timestamp), y: .value(name, point.value),
+                             series: .value(name, point.segment), stacking: .unstacked)
+                        .foregroundStyle(gradient)
+                    LineMark(x: .value(time, point.timestamp), y: .value(name, point.value),
+                             series: .value(name, point.segment))
+                        .foregroundStyle(color)
+                        .lineStyle(stroke)
+                }
+                ForEach(trace.isolatedPoints) { point in
+                    PointMark(x: .value(time, point.timestamp), y: .value(name, point.value))
+                        .symbolSize(12)
+                        .foregroundStyle(color)
+                }
             }
         }
     }
