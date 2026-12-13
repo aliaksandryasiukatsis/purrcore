@@ -264,7 +264,8 @@ struct MenuPanel: View {
     private var portsSummaryRow: some View {
         let total = model.hardware.ports.count
         let active = model.hardware.ports.filter(\.isConnected).count
-        let summary = total > 0 ? tr("%@ из %@ заняты", String(active), String(total)) : nil
+        let summary = model.hasHardwareSnapshot && total > 0
+            ? tr("%@ из %@ заняты", String(active), String(total)) : "—"
         return summaryRow(tr("Порты"), icon: "cable.connector.horizontal", summary: summary) {
             onOpenDashboard(.hardware, .ports)
         }
@@ -450,7 +451,7 @@ struct MenuPanel: View {
 
     @ViewBuilder
     private var usageSummary: some View {
-        if model.historyError != nil {
+        if model.error(for: .usage) != nil {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle")
                 Text(tr("Учёт времени недоступен"))

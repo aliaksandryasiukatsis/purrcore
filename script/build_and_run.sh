@@ -67,9 +67,9 @@ cat >"$INFO_PLIST" <<PLIST
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.0</string>
+  <string>0.9.1</string>
   <key>CFBundleVersion</key>
-  <string>22</string>
+  <string>23</string>
   <key>GitCommitSHA</key>
   <string>$GIT_SHA</string>
   <key>LSMinimumSystemVersion</key>

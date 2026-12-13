@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import ImageIO
 import PurrCoreCore
 import QuartzCore
 import ServiceManagement
@@ -8,7 +9,6 @@ import SwiftUI
 @MainActor
 enum CatAsset {
     static let menuBarSize = NSSize(width: 48, height: 24)
-    static let statusSlotSize = NSSize(width: 48, height: 24)
 
     /// Adapts the menu bar slot width smoothly to any imported pet's natural proportions
     /// (from compact ~1.05:1 sitting/hopping pets up to sleek ~2.35:1 runners),
@@ -22,7 +22,8 @@ enum CatAsset {
         return NSSize(width: (height * clampedAspect).rounded(), height: height)
     }
 
-    static let frames: [NSImage] = (0..<CatAnimationConfig.frameCount).map { frame in
+    static func image(frame: Int) -> NSImage {
+        let frame = min(max(frame, 0), CatAnimationConfig.frameCount - 1)
         let image: NSImage
         if
             let url = PurrCoreResources.bundle.url(forResource: "cat_\(frame)", withExtension: "png"),
@@ -37,15 +38,24 @@ enum CatAsset {
         return image
     }
 
-    static let cgFrames: [CGImage] = frames.compactMap { image in
-        var proposedRect = NSRect(origin: .zero, size: image.size)
-        return image.cgImage(forProposedRect: &proposedRect, context: nil, hints: nil)
-    }
-
-    static let placeholder = NSImage(size: statusSlotSize)
-
-    static func image(frame: Int) -> NSImage {
-        frames[min(max(frame, 0), frames.count - 1)]
+    // Decode directly to the menu's backing pixels. A larger preview owns its
+    // original frames only while mounted, not for the lifetime of the app.
+    static func cgFrames(maxPixelSize: Int? = nil) -> [CGImage] {
+        (0..<CatAnimationConfig.frameCount).compactMap { frame in
+            if let maxPixelSize,
+               let url = PurrCoreResources.bundle.url(forResource: "cat_\(frame)", withExtension: "png"),
+               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                   kCGImageSourceCreateThumbnailFromImageAlways: true,
+                   kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                   kCGImageSourceShouldCacheImmediately: true
+               ] as CFDictionary) {
+                return thumbnail
+            }
+            let image = Self.image(frame: frame)
+            var rect = NSRect(origin: .zero, size: image.size)
+            return image.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
     }
 }
 
@@ -94,19 +104,23 @@ struct AnimatedPetView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: AnimatedPetNSView, context: Context) {
-        let frames = (customFrames?.isEmpty == false ? customFrames : nil) ?? CatAsset.cgFrames
         view.update(
-            frames: frames,
+            customFrames: customFrames,
             cpuPercent: cpuPercent,
             shouldAnimate: animationEnabled && !reduceMotion && !isResting,
             isResting: isResting
         )
+    }
+
+    static func dismantleNSView(_ view: AnimatedPetNSView, coordinator: ()) {
+        view.dismantle()
     }
 }
 
 @MainActor
 final class AnimatedPetNSView: NSView {
     private let petLayer = CALayer()
+    private var previewFrames: [CGImage]?
     private var currentFrameCount = 0
     private var currentFirstFrame: CGImage?
     private var currentSpeed: Float?
@@ -149,7 +163,26 @@ final class AnimatedPetNSView: NSView {
         CATransaction.commit()
     }
 
-    func update(frames: [CGImage], cpuPercent: Double, shouldAnimate: Bool, isResting: Bool) {
+    func dismantle() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        petLayer.removeAllAnimations()
+        petLayer.contents = nil
+        petLayer.removeFromSuperlayer()
+        CATransaction.commit()
+        previewFrames = nil
+        currentFirstFrame = nil
+    }
+
+    func update(customFrames: [CGImage]?, cpuPercent: Double, shouldAnimate: Bool, isResting: Bool) {
+        let frames: [CGImage]
+        if let customFrames, !customFrames.isEmpty {
+            previewFrames = nil
+            frames = customFrames
+        } else {
+            frames = previewFrames ?? CatAsset.cgFrames()
+            previewFrames = frames
+        }
         let framesChanged = frames.count != currentFrameCount || frames.first !== currentFirstFrame
         if framesChanged {
             currentFrameCount = frames.count
@@ -285,6 +318,8 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
         )
 
         if let idx = arguments.firstIndex(of: "--dump-screenshots"), idx + 1 < arguments.count {
+            // This presentation bypasses both window controllers.
+            services.model.setSurface(.popover, active: true)
             let outputDir = URL(fileURLWithPath: arguments[idx + 1], isDirectory: true)
             let langArg = arguments.contains("--lang-en") ? AppLanguage.en : (arguments.contains("--lang-ru") ? AppLanguage.ru : nil)
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.4) {
@@ -579,13 +614,17 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class StatusItemController: NSObject, NSPopoverDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let popover = NSPopover()
+    private var popover: NSPopover?
+    private var popoverClosing = false
+    private var reopenPopover = false
     private let model: AppModel
     private let updater: AppUpdater
     private let openDashboard: (DashboardSection, HardwareFocusArea?) -> Void
     private let openSSDHealth: () -> Void
     private let openSettings: () -> Void
     private let catLayer = CALayer()
+    private var menuFrames: [CGImage] = []
+    private var builtInPixelWidth: Int?
     private var animationSpeed: Float?
     private var lastTitleRefresh = Date.distantPast
     private var cachedStatusMetric: String
@@ -614,29 +653,23 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         self.cachedDetailedInterval = UserDefaults.standard.integer(forKey: AppDefaults.detailedProcessInterval)
         super.init()
 
-        popover.behavior = .applicationDefined
-        popover.animates = true
-        popover.delegate = self
-
         if let button = statusItem.button {
             button.target = self
             button.action = #selector(handleStatusBarClick)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
             button.imagePosition = .imageLeading
             button.imageScaling = .scaleNone
-            button.image = CatAsset.placeholder
+            button.image = NSImage(size: CatAsset.slotSize(for: model.petAnimation))
             button.toolTip = "PurrCore"
             button.font = AppFonts.statusItemButton
             button.wantsLayer = true
             button.postsFrameChangedNotifications = true
 
-            catLayer.contents = CatAsset.cgFrames.first
             catLayer.contentsGravity = .resizeAspect
             catLayer.minificationFilter = .trilinear
             catLayer.magnificationFilter = .linear
             catLayer.contentsScale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
             button.layer?.addSublayer(catLayer)
-            layoutCatLayer(in: button)
 
             NotificationCenter.default.publisher(for: NSView.frameDidChangeNotification, object: button)
                 .sink { [weak self, weak button] _ in
@@ -688,18 +721,17 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
         model.$petAnimation
             .sink { [weak self] frames in
-                guard let self else { return }
-                let resolved = frames ?? CatAsset.cgFrames
-                catLayer.removeAnimation(forKey: "catRun")
-                animationSpeed = nil
-                if let button = statusItem.button {
-                    let slot = CatAsset.slotSize(for: resolved)
-                    if button.image?.size != slot {
-                        button.image = NSImage(size: slot)
-                    }
-                    layoutCatLayer(in: button, frames: resolved)
+                guard let self, let button = statusItem.button else { return }
+                if let frames, !frames.isEmpty {
+                    builtInPixelWidth = nil
+                    setMenuFrames(frames)
+                } else {
+                    // Only request the default artwork after ruling out a custom pet.
+                    builtInPixelWidth = 0
                 }
-                refreshAnimation(cpuPercent: model.snapshot.cpuPercent, frames: resolved)
+                let slot = CatAsset.slotSize(for: frames)
+                if button.image?.size != slot { button.image = NSImage(size: slot) }
+                layoutCatLayer(in: button)
             }
             .store(in: &subscriptions)
 
@@ -832,28 +864,46 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func togglePopover() {
-        popover.isShown ? closePopover() : showPopover()
+        if popoverClosing {
+            reopenPopover.toggle()
+        } else if popover != nil {
+            closePopover()
+        } else {
+            showPopover()
+        }
     }
 
     func showPopover() {
-        guard let button = statusItem.button else { return }
+        if popoverClosing {
+            reopenPopover = true
+            return
+        }
+        guard popover == nil, let button = statusItem.button, button.window != nil else { return }
+        let popover = NSPopover()
+        self.popover = popover
+        popover.behavior = .applicationDefined
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.delegate = self
         model.setSurface(.popover, active: true)
         updater.checkIfStale()
         let hostingController = NSHostingController(
             rootView: MenuPanel(
                 model: model,
                 updater: updater,
-                onOpenDashboard: { [weak self] section, focus in
-                    self?.closePopover()
-                    self?.openDashboard(section, focus)
+                onOpenDashboard: { [weak self, weak popover] section, focus in
+                    guard let self, let popover, self.popover === popover else { return }
+                    closePopover()
+                    openDashboard(section, focus)
                 },
-                onOpenSSDHealth: { [weak self] in
-                    self?.closePopover()
-                    self?.openSSDHealth()
+                onOpenSSDHealth: { [weak self, weak popover] in
+                    guard let self, let popover, self.popover === popover else { return }
+                    closePopover()
+                    openSSDHealth()
                 },
-                onOpenSettings: { [weak self] in
-                    self?.closePopover()
-                    self?.openSettings()
+                onOpenSettings: { [weak self, weak popover] in
+                    guard let self, let popover, self.popover === popover else { return }
+                    closePopover()
+                    openSettings()
                 },
                 onQuit: { NSApp.terminate(nil) }
             )
@@ -866,39 +916,62 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             height: fittingHeight > 100 ? fittingHeight : (model.hasInternalBattery ? 600 : 545)
         )
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        guard self.popover === popover, !popoverClosing else { return }
+        guard popover.isShown else {
+            // AppKit can decline to show a popover anchored to a hidden item.
+            releasePopover(popover)
+            return
+        }
         NSApp.activate(ignoringOtherApps: true)
         popover.contentViewController?.view.window?.makeKey()
-        installDismissMonitors()
+        installDismissMonitors(for: popover)
     }
 
     func closePopover() {
-        removeDismissMonitors()
-        if popover.isShown {
-            popover.performClose(nil)
-        }
+        reopenPopover = false
+        guard let popover, !popoverClosing else { return }
+        popover.performClose(nil)
     }
 
     func closePopoverImmediately() {
+        reopenPopover = false
+        popover?.animates = false
+        popover?.close()
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSPopover, closing === popover else { return }
+        popoverClosing = true
         removeDismissMonitors()
-        if popover.isShown {
-            popover.close()
-        }
     }
 
     func popoverDidClose(_ notification: Notification) {
-        removeDismissMonitors()
-        model.setSurface(.popover, active: false)
-        popover.contentViewController = nil
+        guard let closed = notification.object as? NSPopover, closed === popover else { return }
+        releasePopover(closed)
+        if reopenPopover {
+            reopenPopover = false
+            showPopover()
+        }
     }
 
-    private func installDismissMonitors() {
+    private func releasePopover(_ closed: NSPopover) {
+        removeDismissMonitors()
+        closed.delegate = nil
+        closed.contentViewController = nil
+        popover = nil
+        popoverClosing = false
+        model.setSurface(.popover, active: false)
+    }
+
+    private func installDismissMonitors(for presentation: NSPopover) {
+        guard popover === presentation, !popoverClosing else { return }
         removeDismissMonitors()
 
         globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.popover.isShown else { return }
+        ) { [weak self, weak presentation] _ in
+            Task { @MainActor [weak self, weak presentation] in
+                guard let self, let presentation, self.popover === presentation, !self.popoverClosing else { return }
                 if !self.isPointInsidePopoverOrStatusButton(NSEvent.mouseLocation) {
                     self.closePopover()
                 }
@@ -907,13 +980,13 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
         localEventMonitor = NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
-        ) { [weak self] event in
-            guard let self else { return event }
+        ) { [weak self, weak presentation] event in
+            guard let self, let presentation else { return event }
             let eventType = event.type
             let keyCode: UInt16? = eventType == .keyDown ? event.keyCode : nil
             let eventWindowNumber = event.windowNumber
             let shouldConsume: Bool = MainActor.assumeIsolated {
-                guard self.popover.isShown else { return false }
+                guard self.popover === presentation, !self.popoverClosing else { return false }
                 if let keyCode {
                     if keyCode == 53 {
                         self.closePopover()
@@ -921,7 +994,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                     }
                     return false
                 }
-                let popoverWindowNumber = self.popover.contentViewController?.view.window?.windowNumber
+                let popoverWindowNumber = presentation.contentViewController?.view.window?.windowNumber
                 let statusWindowNumber = self.statusItem.button?.window?.windowNumber
                 if eventWindowNumber != popoverWindowNumber && eventWindowNumber != statusWindowNumber {
                     self.closePopover()
@@ -935,9 +1008,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             forName: NSApplication.didResignActiveNotification,
             object: NSApp,
             queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.popover.isShown else { return }
+        ) { [weak self, weak presentation] _ in
+            Task { @MainActor [weak self, weak presentation] in
+                guard let self, let presentation, self.popover === presentation, !self.popoverClosing else { return }
                 self.closePopover()
             }
         }
@@ -946,12 +1019,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] notification in
+        ) { [weak self, weak presentation] notification in
             let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
             let currentPID = ProcessInfo.processInfo.processIdentifier
             guard activatedPID != currentPID else { return }
-            Task { @MainActor [weak self] in
-                guard let self, self.popover.isShown else { return }
+            Task { @MainActor [weak self, weak presentation] in
+                guard let self, let presentation, self.popover === presentation, !self.popoverClosing else { return }
                 self.closePopover()
             }
         }
@@ -977,7 +1050,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     }
 
     private func isPointInsidePopoverOrStatusButton(_ screenPoint: NSPoint) -> Bool {
-        if let popoverWindow = popover.contentViewController?.view.window,
+        if let popoverWindow = popover?.contentViewController?.view.window,
            popoverWindow.frame.contains(screenPoint)
         {
             return true
@@ -1036,8 +1109,16 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         layoutCatLayer(in: button)
     }
 
-    private func refreshAnimation(cpuPercent: Double, frames: [CGImage]? = nil) {
-        let frames = frames ?? model.petAnimation ?? CatAsset.cgFrames
+    private func setMenuFrames(_ frames: [CGImage]) {
+        menuFrames = frames
+        catLayer.removeAnimation(forKey: "catRun")
+        catLayer.contents = frames.first
+        animationSpeed = nil
+        refreshAnimation(cpuPercent: model.snapshot.cpuPercent)
+    }
+
+    private func refreshAnimation(cpuPercent: Double) {
+        let frames = menuFrames
         let resting = model.isPetResting
         let shouldAnimate = cachedAnimationEnabled
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1084,10 +1165,17 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         catLayer.beginTime = 0
     }
 
-    private func layoutCatLayer(in button: NSStatusBarButton, frames: [CGImage]? = nil) {
-        let resolvedFrames = frames ?? model.petAnimation ?? CatAsset.cgFrames
+    private func layoutCatLayer(in button: NSStatusBarButton) {
         let height = button.bounds.height > 0 ? button.bounds.height : CatAsset.menuBarSize.height
-        let slot = CatAsset.slotSize(for: resolvedFrames, height: height)
+        let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        if let builtInPixelWidth {
+            let width = Int(ceil(CatAsset.slotSize(for: nil, height: height).width * scale))
+            if width != builtInPixelWidth {
+                self.builtInPixelWidth = width
+                setMenuFrames(CatAsset.cgFrames(maxPixelSize: width))
+            }
+        }
+        let slot = CatAsset.slotSize(for: builtInPixelWidth == nil ? menuFrames : nil, height: height)
         let fallback = NSRect(
             x: 4,
             y: 0,
@@ -1103,7 +1191,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             width: slot.width,
             height: height
         )
-        let scale = button.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if catLayer.contentsScale != scale {

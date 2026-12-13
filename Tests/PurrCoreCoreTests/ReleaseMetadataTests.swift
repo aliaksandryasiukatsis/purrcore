@@ -13,8 +13,8 @@ final class ReleaseMetadataTests: XCTestCase {
         let info = try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(script[from..<to].utf8),
             format: nil) as? [String: Any])
         let version = try XCTUnwrap(info["CFBundleShortVersionString"] as? String)
-        XCTAssertEqual(version, "0.9.0")
-        XCTAssertEqual(info["CFBundleVersion"] as? String, "22")
+        XCTAssertEqual(version, "0.9.1")
+        XCTAssertEqual(info["CFBundleVersion"] as? String, "23")
         XCTAssertEqual(SemanticVersion(parsing: "v" + version)?.description, version)
         let updater = try String(contentsOf: root.appendingPathComponent("Sources/PurrCore/AppUpdater.swift"), encoding: .utf8)
         XCTAssertTrue(updater.contains(#"(info?["CFBundleShortVersionString"] as? String) ?? ""# + version + "\""))
@@ -55,6 +55,19 @@ final class ReleaseMetadataTests: XCTestCase {
         let url = root.appendingPathComponent("Sources/PurrCore/Resources/\(code).lproj/Localizable.strings")
         return try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(contentsOf: url),
             format: nil) as? [String: String])
+    }
+
+    func testChartAccessibilityMetricsHaveDistinctLocalizedLabelsAndUnits() throws {
+        let series = HistorySeries()
+        let metrics = [series.cpu, series.gpu, series.memory, series.swap, series.network, series.disk].map(\.metric)
+        XCTAssertEqual(metrics, [.cpu, .gpu, .memory, .swap, .network, .disk])
+        XCTAssertEqual(metrics.map(\.unit), [.percent, .percent, .bytes, .bytes, .rate, .rate])
+        for code in ["en", "ru"] {
+            let strings = try table(code)
+            let labels = try metrics.map { try XCTUnwrap(strings[$0.rawValue]) }
+            XCTAssertEqual(Set(labels).count, metrics.count)
+            XCTAssertFalse(labels.contains(try XCTUnwrap(strings["Значение"])))
+        }
     }
 
     func testLocalizationKeysAndFormatArgumentsStayInSync() throws {

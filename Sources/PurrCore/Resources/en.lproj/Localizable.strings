@@ -918,3 +918,10 @@
 "Занято в Swap" = "Swap used";
 "Обмен со Swap сейчас" = "Live swap activity";
 "Есть неопознанные процессы" = "Some processes couldn’t be identified";
+
+"Загрузка процессора" = "CPU usage";
+"Загрузка GPU" = "GPU usage";
+"Занято памяти" = "Memory used";
+"Сеть: приём и передача" = "Network: download and upload";
+"Диск: чтение и запись" = "Disk: read and write";
+"Не удалось загрузить историю ресурсов: %@" = "Could not load resource history: %@";

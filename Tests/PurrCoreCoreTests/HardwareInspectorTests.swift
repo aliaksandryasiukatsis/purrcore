@@ -242,6 +242,24 @@ final class HardwareInspectorTests: XCTestCase {
         XCTAssertEqual(parsedEPR?.speedDescription, "USB4 Gen 3 (40 Gbps)")
     }
 
+    func testDeferredHardwareFocusSelectsOnlyAvailableTargets() {
+        XCTAssertNil(HardwareSelection.initial(in: .empty, focus: .display("external")))
+        XCTAssertNil(HardwareSelection.initial(in: .empty, focus: .ports))
+        let port = USBCPortInspection(
+            id: "u1", name: "USB-C", portKind: .usbC, portNumber: 1,
+            isConnected: true, plugOrientation: nil, activeTransports: [],
+            activeCable: nil, opticalCable: nil, dpMode: .none, dpLinkSummary: nil,
+            dpDisplayName: nil, emarker: nil, connectedDeviceNames: []
+        )
+        let sample = HardwareSnapshot(capturedAt: .now, displays: [display(offered: 120)], ports: [port],
+                                      peripherals: [], builtInPower: .unavailable, externalPlug: nil)
+        XCTAssertEqual(HardwareSelection.initial(in: sample, focus: .ports), .port("u1"))
+        XCTAssertEqual(HardwareSelection.initial(in: sample, focus: .display("external")), .display("external"))
+        XCTAssertEqual(HardwareSelection.initial(in: sample, focus: .display("gone")), .display("external"))
+        XCTAssertFalse(HardwareSelection.port("gone").isPresent(in: sample))
+        XCTAssertTrue(HardwareSelection.display("external").isPresent(in: sample))
+    }
+
     func testTypeCPinoutHighlightsOnlyWhenOrientationAndTransportsAreKnown() {
         let unknownPort = USBCPortInspection(
             id: "u1", name: "Port-USB-C@2", portKind: .usbC, portNumber: 2,

@@ -1,4 +1,5 @@
 import AppKit
+import PurrCoreCore
 import SwiftUI
 
 @MainActor
@@ -16,7 +17,7 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
             NSApp.activate(ignoringOtherApps: true)
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
-            updateServicesVisibility(window)
+            updateDashboardVisibility(window)
             return
         }
 
@@ -38,27 +39,31 @@ final class DashboardWindowController: NSObject, NSWindowDelegate {
         windowController = controller
         NSApp.activate(ignoringOtherApps: true)
         controller.showWindow(nil)
-        updateServicesVisibility(window)
+        updateDashboardVisibility(window)
     }
 
-    private func updateServicesVisibility(_ window: NSWindow) {
+    private func updateDashboardVisibility(_ window: NSWindow) {
         guard window === windowController?.window else { return }
-        activeModel?.networkServices.setServicesContext(visible: window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible))
+        let visible = window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+        activeModel?.networkServices.setServicesContext(visible: visible)
+        activeModel?.setDashboardContext(visible: visible)
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        if let window = notification.object as? NSWindow { updateServicesVisibility(window) }
+        if let window = notification.object as? NSWindow { updateDashboardVisibility(window) }
     }
 
     func windowWillMiniaturize(_ notification: Notification) {
         activeModel?.networkServices.setServicesContext(visible: false)
+        activeModel?.setDashboardContext(visible: false)
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
-        if let window = notification.object as? NSWindow { updateServicesVisibility(window) }
+        if let window = notification.object as? NSWindow { updateDashboardVisibility(window) }
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === windowController?.window else { return }
         activeModel?.networkServices.setServicesContext(visible: false, selected: false)
         activeModel?.setSurface(.dashboard, active: false)
         activeModel = nil

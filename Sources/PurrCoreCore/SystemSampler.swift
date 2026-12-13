@@ -57,6 +57,7 @@ public actor SystemSampler {
     private var descriptorByProcessKey: [ProcessKey: ProcessDescriptor] = [:]
     private var pathByProcessKey: [ProcessKey: String] = [:]
     private var descriptorCacheByPath: [String: ProcessDescriptor] = [:]
+    private var applicationNames: [String: String] = [:]
     private var pidPathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
     private var lastProcessGroups: [ProcessGroupSample] = []
     private let humanizer = ProcessHumanizer()
@@ -331,19 +332,25 @@ public actor SystemSampler {
     }
 
     public func sample(includeProcesses: Bool) -> SystemSnapshot {
+        sample(includeProcesses: includeProcesses, processBaselineOnly: false)
+    }
+
+    /// At closed launch only counters are needed; the next full sweep has a valid CPU delta.
+    package func sample(includeProcesses: Bool, processBaselineOnly: Bool) -> SystemSnapshot {
         let date = Date()
         let timestamp = date.timeIntervalSince1970
         let ticks = sampleHostCPUPerCore()
         let cpu = cpuUsage(perCore: ticks, legacy: ticks == nil ? sampleHostCPULegacy() : nil)
         let perCore = cpu?.perCore ?? []
-        let gpu = sampleGPUPercent()
+        let gpu = autoreleasepool { sampleGPUPercent() }
         let memory = sampleMemory()
         let totals64 = sampleNetworkTotals64()
         let network = networkUsage(totals: totals64 ?? sampleNetworkTotalsLegacy(), legacy: totals64 == nil, timestamp: timestamp)
-        let disk = diskRates.update(totals: sampleDiskTotals(), timestamp: timestamp)
+        let diskTotals = autoreleasepool { sampleDiskTotals() }
+        let disk = diskRates.update(totals: diskTotals, timestamp: timestamp)
 
         if includeProcesses {
-            lastProcessGroups = sampleProcesses(timestamp: timestamp)
+            lastProcessGroups = sampleProcesses(timestamp: timestamp, baselineOnly: processBaselineOnly)
         }
 
         let matchedClusters = coreClusters.count == perCore.count ? coreClusters : []
@@ -674,7 +681,7 @@ public actor SystemSampler {
         }
     }
 
-    private func sampleProcesses(timestamp: TimeInterval) -> [ProcessGroupSample] {
+    private func sampleProcesses(timestamp: TimeInterval, baselineOnly: Bool) -> [ProcessGroupSample] {
         let requestedCapacity = max(Int(proc_listallpids(nil, 0)), 512) + 64
         var pids = [pid_t](repeating: 0, count: requestedCapacity)
         let count = pids.withUnsafeMutableBytes { buffer in
@@ -685,9 +692,11 @@ public actor SystemSampler {
         var currentValues: [ProcessKey: PreviousProcessValue] = [:]
         currentValues.reserveCapacity(Int(count))
         var liveDescriptors: [ProcessKey: ProcessDescriptor] = [:]
-        liveDescriptors.reserveCapacity(Int(count))
         var livePaths: [ProcessKey: String] = [:]
-        livePaths.reserveCapacity(Int(count))
+        if !baselineOnly {
+            liveDescriptors.reserveCapacity(Int(count))
+            livePaths.reserveCapacity(Int(count))
+        }
         var groups: [String: ProcessAccumulator] = [:]
 
         for pid in pids.prefix(Int(count)) where pid > 0 {
@@ -734,6 +743,7 @@ public actor SystemSampler {
             )
             let current = PreviousProcessValue(totalMachTicks: totalMachTicks, timestamp: timestamp)
             currentValues[key] = current
+            if baselineOnly { continue }
 
             let cpuPercent: Double
             if
@@ -766,7 +776,9 @@ public actor SystemSampler {
                 if let cachedByPath = descriptorCacheByPath[cacheKey] {
                     descriptor = cachedByPath
                 } else {
-                    descriptor = humanizer.describe(executableName: name, path: path)
+                    descriptor = autoreleasepool {
+                        humanizer.describe(executableName: name, path: path, applicationNames: &applicationNames)
+                    }
                     descriptorCacheByPath[cacheKey] = descriptor
                 }
             }
@@ -828,6 +840,7 @@ public actor SystemSampler {
         }
 
         previousProcesses = currentValues
+        if baselineOnly { return [] }
         descriptorByProcessKey = liveDescriptors
         pathByProcessKey = livePaths
         if descriptorCacheByPath.count > 2_000 {

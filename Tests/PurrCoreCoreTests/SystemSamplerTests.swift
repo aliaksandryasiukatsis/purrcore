@@ -102,7 +102,8 @@ final class SystemSamplerTests: XCTestCase {
 
     func testSamplesLiveMacMetricsAndProcesses() async {
         let sampler = SystemSampler()
-        _ = await sampler.sample(includeProcesses: true)
+        let baseline = await sampler.sample(includeProcesses: true, processBaselineOnly: true)
+        XCTAssertTrue(baseline.processes.isEmpty)
         try? await Task.sleep(nanoseconds: 1_100_000_000)
 
         let sample = await sampler.sample(includeProcesses: true)
@@ -115,6 +116,9 @@ final class SystemSamplerTests: XCTestCase {
         XCTAssertTrue(sample.perCoreCPU.allSatisfy { (0...100).contains($0) })
         XCTAssertGreaterThan(sample.processes.count, 0)
         XCTAssertGreaterThan(sample.processes.map(\.residentBytes).max() ?? 0, 0)
+        // Even the test runner has accumulated work since its counter was read.
+        // A missing baseline would instead force all first full samples to zero.
+        XCTAssertTrue(sample.processes.contains { $0.cpuPercent > 0 })
     }
 
     func testProcessCPUShareConvertsMachTimebaseAndNormalizesAcrossCores() {

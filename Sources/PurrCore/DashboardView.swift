@@ -1,20 +1,9 @@
+import Accessibility
 import Charts
 import PurrCoreCore
 import SwiftUI
 
-enum DashboardSection: String, CaseIterable, Identifiable {
-    case overview
-    case hardware
-    case services
-    case cpu
-    case memory
-    case network
-    case disk
-    case usage
-    case tasks
-
-    var id: String { rawValue }
-
+extension DashboardSection {
     var title: String {
         switch self {
         case .overview: tr("Обзор")
@@ -89,6 +78,14 @@ struct DashboardView: View {
                     Divider()
                 }
                 ProcessWatchStrip(model: model)
+                if model.hasChartConsumer, let error = model.error(for: .charts) {
+                    Label(tr("Не удалось загрузить историю ресурсов: %@", error), systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 18)
+                        .padding(.top, 10)
+                }
                 detail(for: activeSection)
             }
             .background(Color(nsColor: .windowBackgroundColor))
@@ -104,6 +101,7 @@ struct DashboardView: View {
         }
         .onChange(of: activeSection, initial: true) { _, section in
             model.networkServices.setServicesContext(selected: section == .services)
+            model.setDashboardContext(section: section)
         }
         .onChange(of: model.requestedDashboardSection) { _, newSection in
             if let newSection {
@@ -269,7 +267,7 @@ private struct OverviewDashboard: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 12) {
-                if let error = model.historyError {
+                if let error = model.error(for: .usage) {
                     UsageUnavailableCard(message: error)
                 } else {
                     UsageOverviewCard(report: model.usageReport, showBattery: model.hasInternalBattery)
@@ -280,8 +278,7 @@ private struct OverviewDashboard: View {
                     value: model.snapshot.availability.cpu ? MetricFormat.percent(model.snapshot.cpuPercent) : "—",
                     detail: tr("доля от всего Mac"),
                     color: .blue,
-                    points: model.displayedHistory.filter(\.availability.cpu),
-                    yValue: { $0.cpuPercent },
+                    trace: model.chartSeries.cpu,
                     extraHeader: {
                         CoreLoadStrip(
                             perCoreCPU: model.snapshot.perCoreCPU,
@@ -298,8 +295,7 @@ private struct OverviewDashboard: View {
                         value: MetricFormat.percent(gpu),
                         detail: tr("аппаратное ускорение"),
                         color: .indigo,
-                        points: model.displayedHistory.filter { $0.gpuPercent != nil },
-                        yValue: { $0.gpuPercent ?? 0 }
+                        trace: model.chartSeries.gpu
                     )
                 }
 
@@ -308,8 +304,7 @@ private struct OverviewDashboard: View {
                     value: model.snapshot.availability.memory ? MetricFormat.bytes(model.snapshot.memory.usedBytes) : "—",
                     detail: memoryDetail,
                     color: .blue,
-                    points: model.displayedHistory.filter(\.availability.memory),
-                    yValue: { Double($0.memoryUsedBytes) }
+                    trace: model.chartSeries.memory
                 )
 
                 MetricHistoryCard(
@@ -317,8 +312,7 @@ private struct OverviewDashboard: View {
                     value: model.snapshot.availability.network ? "↓ \(MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond))" : "—",
                     detail: model.snapshot.availability.network ? "↑ \(MetricFormat.compactRate(model.snapshot.network.uploadBytesPerSecond))" : "—",
                     color: .teal,
-                    points: model.displayedHistory.filter(\.availability.network),
-                    yValue: { $0.networkDownloadBytesPerSecond + $0.networkUploadBytesPerSecond }
+                    trace: model.chartSeries.network
                 )
 
                 MetricHistoryCard(
@@ -326,8 +320,7 @@ private struct OverviewDashboard: View {
                     value: model.snapshot.availability.disk ? tr("чтение %@", MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond)) : "—",
                     detail: model.snapshot.availability.disk ? tr("запись %@", MetricFormat.compactRate(model.snapshot.disk.uploadBytesPerSecond)) : "—",
                     color: .orange,
-                    points: model.displayedHistory.filter(\.availability.disk),
-                    yValue: { $0.diskReadBytesPerSecond + $0.diskWriteBytesPerSecond }
+                    trace: model.chartSeries.disk
                 )
 
                 HStack(alignment: .top, spacing: 12) {
@@ -393,13 +386,13 @@ private struct UsageDashboard: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 14) {
-                if let error = model.historyError {
+                if let error = model.error(for: .usage) {
                     UsageUnavailableCard(message: error)
                 } else {
                     LedgerStripCard(items: ledgerItems)
                 }
                 SleepAssertionsCard()
-                if model.historyError == nil {
+                if model.error(for: .usage) == nil {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -694,11 +687,8 @@ private struct ProcessorDashboard: View {
                 .cardStyle()
 
                 LargeHistoryChart(
-                    points: model.displayedHistory.filter(\.availability.cpu),
-                    color: .blue,
-                    yValue: { $0.cpuPercent },
-                    yFormat: { MetricFormat.axisPercent($0) },
-                    yDomain: 0...100
+                    trace: model.chartSeries.cpu,
+                    color: .blue
                 )
 
                 ConsumerList(
@@ -706,8 +696,8 @@ private struct ProcessorDashboard: View {
                     subtitle: scope == .history
                         ? tr("Средняя доля CPU за выбранный период (%@)", tr(model.selectedRange.title))
                         : nil,
-                    emptyText: scope == .history
-                        ? tr("За выбранный период пока нет сохранённых срезов процессов.")
+                    emptyText: scope == .history && !model.isLoading(.historicalCPU)
+                        ? model.error(for: .historicalCPU) ?? tr("За выбранный период пока нет сохранённых срезов процессов.")
                         : tr("Собираю подробный срез…"),
                     samples: displayedProcesses,
                     isLive: scope == .live,
@@ -727,6 +717,9 @@ private struct ProcessorDashboard: View {
                 )
             }
             .padding(18)
+        }
+        .onChange(of: scope, initial: true) { _, value in
+            model.setHistoricalProcesses(value == .history, section: .cpu)
         }
     }
 }
@@ -826,20 +819,16 @@ private struct MemoryDashboard: View {
 
                 LargeHistoryChart(
                     title: tr("История памяти"),
-                    points: model.displayedHistory.filter(\.availability.memory),
-                    color: .blue,
-                    yValue: { Double($0.memoryUsedBytes) },
-                    yFormat: { MetricFormat.shortBytes(UInt64(max($0, 0))) }
+                    trace: model.chartSeries.memory,
+                    color: .blue
                 )
 
                 LargeHistoryChart(
                     title: tr("История Swap"),
                     trailingText: model.snapshot.availability.swap ? MetricFormat.bytes(model.snapshot.memory.swapUsedBytes) : "—",
-                    points: model.displayedHistory.filter(\.availability.swap),
+                    trace: model.chartSeries.swap,
                     color: .orange,
-                    height: 165,
-                    yValue: { Double($0.swapUsedBytes) },
-                    yFormat: { MetricFormat.shortBytes(UInt64(max($0, 0))) }
+                    height: 165
                 )
 
                 ConsumerList(
@@ -847,8 +836,8 @@ private struct MemoryDashboard: View {
                     subtitle: scope == .history
                         ? tr("Пик физической памяти за выбранный период (%@)", tr(model.selectedRange.title))
                         : tr("Физическая память (как в Мониторинге системы)"),
-                    emptyText: scope == .history
-                        ? tr("За выбранный период пока нет сохранённых срезов процессов.")
+                    emptyText: scope == .history && !model.isLoading(.historicalMemory)
+                        ? model.error(for: .historicalMemory) ?? tr("За выбранный период пока нет сохранённых срезов процессов.")
                         : tr("Собираю подробный срез…"),
                     samples: displayedProcesses,
                     isLive: scope == .live,
@@ -868,6 +857,9 @@ private struct MemoryDashboard: View {
                 )
             }
             .padding(18)
+        }
+        .onChange(of: scope, initial: true) { _, value in
+            model.setHistoricalProcesses(value == .history, section: .memory)
         }
     }
 }
@@ -909,14 +901,8 @@ private struct ThroughputDashboard: View {
                     )
                 ])
                 LargeHistoryChart(
-                    points: model.displayedHistory.filter { kind == .network ? $0.availability.network : $0.availability.disk },
-                    color: kind == .network ? .teal : .orange,
-                    yValue: { point in
-                        kind == .network
-                            ? point.networkDownloadBytesPerSecond + point.networkUploadBytesPerSecond
-                            : point.diskReadBytesPerSecond + point.diskWriteBytesPerSecond
-                    },
-                    yFormat: { MetricFormat.compactRate($0) }
+                    trace: kind == .network ? model.chartSeries.network : model.chartSeries.disk,
+                    color: kind == .network ? .teal : .orange
                 )
             }
             .padding(18)
@@ -940,7 +926,14 @@ private struct TaskDashboard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .cardStyle()
 
-                if model.taskMarkers.isEmpty {
+                if let error = model.error(for: .taskMarkers) {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .cardStyle()
+                } else if model.taskMarkers.isEmpty && model.isLoading(.taskMarkers) {
+                    ProgressView(tr("Собираю подробный срез…"))
+                        .frame(maxWidth: .infinity, minHeight: 280)
+                } else if model.taskMarkers.isEmpty {
                     ContentUnavailableView(
                         tr("Пока нет меток"),
                         systemImage: "flag",
@@ -950,7 +943,7 @@ private struct TaskDashboard: View {
                 } else {
                     VStack(spacing: 0) {
                         ForEach(model.taskMarkers.reversed()) { marker in
-                            TaskMarkerRow(marker: marker, history: model.displayedHistory)
+                            TaskMarkerRow(marker: marker, history: model.taskHistory)
                             if marker.id != model.taskMarkers.first?.id { Divider() }
                         }
                     }
@@ -967,8 +960,7 @@ private struct MetricHistoryCard<ExtraHeader: View>: View {
     let value: String
     let detail: String
     let color: Color
-    let points: [HistoryPoint]
-    let yValue: (HistoryPoint) -> Double
+    let trace: HistorySeries.Trace
     let extraHeader: ExtraHeader
 
     init(
@@ -976,16 +968,14 @@ private struct MetricHistoryCard<ExtraHeader: View>: View {
         value: String,
         detail: String,
         color: Color,
-        points: [HistoryPoint],
-        yValue: @escaping (HistoryPoint) -> Double,
+        trace: HistorySeries.Trace,
         @ViewBuilder extraHeader: () -> ExtraHeader
     ) {
         self.title = title
         self.value = value
         self.detail = detail
         self.color = color
-        self.points = points
-        self.yValue = yValue
+        self.trace = trace
         self.extraHeader = extraHeader()
     }
 
@@ -1008,7 +998,13 @@ private struct MetricHistoryCard<ExtraHeader: View>: View {
             }
             .frame(width: 256, alignment: .leading)
 
-            CompactHistoryChart(points: points, color: color, yValue: yValue)
+            if !trace.points.isEmpty {
+                HistoryPlot(trace: trace, color: color, compact: true)
+                    .equatable()
+                    .frame(height: 68)
+            } else {
+                Spacer(minLength: 0)
+            }
         }
         .frame(maxWidth: .infinity)
         .cardStyle(padding: 14)
@@ -1021,59 +1017,132 @@ private extension MetricHistoryCard where ExtraHeader == EmptyView {
         value: String,
         detail: String,
         color: Color,
-        points: [HistoryPoint],
-        yValue: @escaping (HistoryPoint) -> Double
+        trace: HistorySeries.Trace
     ) {
         self.init(
             title: title,
             value: value,
             detail: detail,
             color: color,
-            points: points,
-            yValue: yValue,
+            trace: trace,
             extraHeader: { EmptyView() }
         )
     }
 }
 
-private struct CompactHistoryChart: View {
-    let points: [HistoryPoint]
+private extension HistorySeries.Metric {
+    func formatted(_ value: Double) -> String {
+        switch unit {
+        case .percent: MetricFormat.percent(value)
+        case .bytes: MetricFormat.shortBytes(UInt64(max(value, 0)))
+        case .rate: MetricFormat.compactRate(value)
+        }
+    }
+}
+
+private struct HistoryPlot: View, Equatable {
+    let trace: HistorySeries.Trace
     let color: Color
-    let yValue: (HistoryPoint) -> Double
+    let compact: Bool
 
     var body: some View {
-        Chart(points) { point in
-            AreaMark(
-                x: .value(tr("Время"), point.timestamp),
-                y: .value(tr("Значение"), yValue(point))
-            )
-            .foregroundStyle(
-                LinearGradient(colors: [color.opacity(0.24), color.opacity(0.01)], startPoint: .top, endPoint: .bottom)
-            )
-            LineMark(
-                x: .value(tr("Время"), point.timestamp),
-                y: .value(tr("Значение"), yValue(point))
-            )
-            .foregroundStyle(color)
-            .lineStyle(.init(lineWidth: 1.5))
+        let time = tr("Время")
+        let metric = trace.metric
+        let name = tr(metric.rawValue)
+        let gradient = LinearGradient(colors: [color.opacity(compact ? 0.24 : 0.22), color.opacity(0.01)],
+                                      startPoint: .top, endPoint: .bottom)
+        let stroke = StrokeStyle(lineWidth: compact ? 1.5 : 1.8)
+        let chart = Chart {
+            if #available(macOS 15.0, *) {
+                AreaPlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
+                         series: .value(name, \.segment), stacking: .unstacked)
+                    .foregroundStyle(gradient)
+                LinePlot(trace.points, x: .value(time, \.timestamp), y: .value(name, \.value),
+                         series: .value(name, \.segment))
+                    .foregroundStyle(color)
+                    .lineStyle(stroke)
+            } else {
+                ForEach(trace.points) { point in
+                    AreaMark(x: .value(time, point.timestamp), y: .value(name, point.value),
+                             series: .value(name, point.segment), stacking: .unstacked)
+                        .foregroundStyle(gradient)
+                    LineMark(x: .value(time, point.timestamp), y: .value(name, point.value),
+                             series: .value(name, point.segment))
+                        .foregroundStyle(color)
+                        .lineStyle(stroke)
+                }
+            }
+            ForEach(trace.isolatedPoints) { point in
+                PointMark(x: .value(time, point.timestamp), y: .value(name, point.value))
+                    .symbolSize(12)
+                    .foregroundStyle(color)
+            }
         }
-        .chartXAxis(.hidden)
-        .chartYAxis(.hidden)
-        .frame(height: 68)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(trace.points.last.map { metric.formatted($0.value) } ?? "—")
+        .accessibilityChartDescriptor(Descriptor(trace: trace, name: name, time: time))
+
+        if compact {
+            chart.chartXAxis(.hidden).chartYAxis(.hidden)
+        } else {
+            let detailed = chart.chartYAxis {
+                AxisMarks(position: .leading) { value in
+                    AxisGridLine().foregroundStyle(.secondary.opacity(0.14))
+                    AxisValueLabel {
+                        if let number = value.as(Double.self) {
+                            Text(metric.formatted(number)).font(.caption2).monospacedDigit()
+                        }
+                    }
+                }
+            }
+            if metric.unit == .percent {
+                detailed.chartYScale(domain: 0...100)
+            } else {
+                detailed
+            }
+        }
+    }
+
+    // Build audio-graph data only when requested, with the same gaps as the marks.
+    private struct Descriptor: AXChartDescriptorRepresentable {
+        let trace: HistorySeries.Trace
+        let name: String
+        let time: String
+
+        func makeChartDescriptor() -> AXChartDescriptor {
+            let start = trace.points.first?.timestamp.timeIntervalSince1970 ?? 0
+            let end = max(start + 1, trace.points.last?.timestamp.timeIntervalSince1970 ?? 0)
+            let upper = trace.metric.unit == .percent ? 100 : max(1, trace.points.lazy.map(\.value).max() ?? 0)
+            let x = AXNumericDataAxisDescriptor(title: time, range: start...end, gridlinePositions: []) {
+                Date(timeIntervalSince1970: $0).formatted(date: .abbreviated, time: .standard)
+            }
+            let y = AXNumericDataAxisDescriptor(title: name, range: 0...upper, gridlinePositions: [],
+                                                valueDescriptionProvider: trace.metric.formatted)
+            let groups = Dictionary(grouping: trace.points, by: \.segment)
+            let series = groups.keys.sorted().map { key in
+                let points = groups[key, default: []]
+                return AXDataSeriesDescriptor(name: name, isContinuous: points.count > 1, dataPoints: points.map {
+                    AXDataPoint(x: $0.timestamp.timeIntervalSince1970, y: $0.value)
+                })
+            }
+            return AXChartDescriptor(title: name, xAxis: x, yAxis: y, series: series)
+        }
     }
 }
 
 private struct LargeHistoryChart: View {
     var title: String? = nil
     var trailingText: String? = nil
-    let points: [HistoryPoint]
+    let trace: HistorySeries.Trace
     let color: Color
     var height: CGFloat = 250
-    let yValue: (HistoryPoint) -> Double
-    let yFormat: (Double) -> String
-    var yDomain: ClosedRange<Double>? = nil
 
     var body: some View {
+        if !trace.points.isEmpty || trailingText != nil { content }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 10) {
             if title != nil || trailingText != nil {
                 HStack {
@@ -1090,48 +1159,15 @@ private struct LargeHistoryChart: View {
                     }
                 }
             }
-            chartBody
-                .frame(height: height)
+            if !trace.points.isEmpty {
+                HistoryPlot(trace: trace, color: color, compact: false)
+                    .equatable()
+                    .frame(height: height)
+            }
         }
         .cardStyle()
     }
 
-    @ViewBuilder
-    private var chartBody: some View {
-        let baseChart = Chart(points) { point in
-            AreaMark(
-                x: .value(tr("Время"), point.timestamp),
-                y: .value(tr("Значение"), yValue(point))
-            )
-            .foregroundStyle(
-                LinearGradient(colors: [color.opacity(0.22), color.opacity(0.01)], startPoint: .top, endPoint: .bottom)
-            )
-            LineMark(
-                x: .value(tr("Время"), point.timestamp),
-                y: .value(tr("Значение"), yValue(point))
-            )
-            .foregroundStyle(color)
-            .lineStyle(.init(lineWidth: 1.8))
-        }
-        .chartYAxis {
-            AxisMarks(position: .leading) { value in
-                AxisGridLine().foregroundStyle(.secondary.opacity(0.14))
-                AxisValueLabel {
-                    if let number = value.as(Double.self) {
-                        Text(yFormat(number))
-                            .font(.caption2)
-                            .monospacedDigit()
-                    }
-                }
-            }
-        }
-
-        if let yDomain {
-            baseChart.chartYScale(domain: yDomain)
-        } else {
-            baseChart
-        }
-    }
 }
 
 private struct ConsumerList<HeaderAccessory: View>: View {
@@ -1332,7 +1368,9 @@ private struct TaskMarkerRow: View {
     let history: [HistoryPoint]
 
     private var nearestPoint: HistoryPoint? {
-        history.min {
+        guard let first = history.first, let last = history.last,
+              first.timestamp <= marker.timestamp, marker.timestamp <= last.timestamp else { return nil }
+        return history.min {
             abs($0.timestamp.timeIntervalSince(marker.timestamp)) < abs($1.timestamp.timeIntervalSince(marker.timestamp))
         }
     }

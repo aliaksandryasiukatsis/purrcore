@@ -563,6 +563,136 @@ final class HistoryStoreTests: XCTestCase {
         XCTAssertEqual(byMemory[0].residentBytes, 4_000_000_000)
     }
 
+    func testStreamingRankingsMatchSQLiteAggregatesAcrossGapsTiesAndLegacyRows() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(fixture.databaseURL.path, &connection), SQLITE_OK)
+        let db = try XCTUnwrap(connection)
+        defer { sqlite3_close(db) }
+
+        // Out-of-order writes, inclusive bounds, fractional slots, independent metadata
+        // maxima, canonically equivalent (but byte-distinct) keys, and missing metrics.
+        let rows = """
+        INSERT INTO process_samples VALUES
+          (99,     'outside','Outside','','other',999,9999,99,999,999),
+          (104,    'a','A','Z','ai',2.75,400,1,NULL,123),
+          (100,    'a','Z','B','other',1.25,200,5,555,NULL),
+          (100.25, 'a','C','C','browser',1,100,2,0,100),
+          (100,    'b','B','','other',5,300,3,NULL,NULL),
+          (102,    'c','C','','other',3,400,1,0,NULL),
+          (102,    'e\u{301}','D','','media',1,101,2,NULL,0),
+          (102,    'é','E','','system',1,101,1,1,NULL),
+          (105,    'a','Outside','','system',999,9999,99,999,999);
+        WITH RECURSIVE slots(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM slots WHERE i<99)
+        INSERT INTO process_samples
+          SELECT 101+i/100.0, 'fraction', 'Fraction', '', 'system', 0.1, 99, 1, NULL, NULL FROM slots;
+        """
+        XCTAssertEqual(sqlite3_exec(db, rows, nil, nil, nil), SQLITE_OK)
+
+        func reference(_ sort: ProcessHistorySort, limit: Int) throws -> [ProcessGroupSample] {
+            let order = sort == .cpu ? "SUM(cpu_percent) DESC, MAX(resident_bytes) DESC"
+                : "MAX(resident_bytes) DESC, SUM(cpu_percent) DESC"
+            let sql = """
+            SELECT group_key, MAX(display_name), MAX(explanation), MAX(category),
+                   SUM(cpu_percent) / (SELECT CAST(COUNT(DISTINCT timestamp) AS REAL)
+                                       FROM process_samples WHERE timestamp BETWEEN 100 AND 104),
+                   MAX(resident_bytes), MAX(process_count), MAX(resident_rss_bytes), MAX(phys_footprint_bytes)
+            FROM process_samples WHERE timestamp BETWEEN 100 AND 104
+            GROUP BY group_key ORDER BY \(order), group_key LIMIT \(max(limit, 1));
+            """
+            var prepared: OpaquePointer?
+            XCTAssertEqual(sqlite3_prepare_v2(db, sql, -1, &prepared, nil), SQLITE_OK)
+            let statement = try XCTUnwrap(prepared)
+            defer { sqlite3_finalize(statement) }
+            var expected: [ProcessGroupSample] = []
+            while sqlite3_step(statement) == SQLITE_ROW {
+                func text(_ column: Int32) -> String { String(cString: sqlite3_column_text(statement, column)) }
+                func bytes(_ column: Int32) -> UInt64? {
+                    sqlite3_column_type(statement, column) == SQLITE_NULL ? nil : UInt64(sqlite3_column_int64(statement, column))
+                }
+                expected.append(.init(groupKey: text(0), displayName: text(1), explanation: text(2),
+                    category: try XCTUnwrap(ProcessCategory(rawValue: text(3))),
+                    cpuPercent: sqlite3_column_double(statement, 4), residentBytes: try XCTUnwrap(bytes(5)),
+                    processCount: Int(sqlite3_column_int(statement, 6)), residentRSSBytes: bytes(7),
+                    physicalFootprintBytes: bytes(8)))
+            }
+            return expected
+        }
+
+        let start = Date(timeIntervalSince1970: 100), end = Date(timeIntervalSince1970: 104)
+        for order in [ProcessHistorySort.cpu, .memory] {
+            for limit in [0, 3, 16] {
+                let actual = try await store.loadTopProcessGroups(since: start, until: end, sortBy: order, limit: limit)
+                let expected = try reference(order, limit: limit)
+                XCTAssertEqual(actual, expected)
+                XCTAssertEqual(actual.map { Data($0.groupKey.utf8) }, expected.map { Data($0.groupKey.utf8) })
+            }
+        }
+        let empty = try await store.loadTopProcessGroups(since: end, until: start)
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testCancelledDashboardReadsLeaveWriterAndFutureReadsUsable() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let checks: [() async throws -> Void] = [
+            { _ = try await store.loadTopProcessGroups(since: now, until: now) },
+            { _ = try await store.loadTaskMarkers(since: now, until: now) },
+            { _ = try await store.loadSystemHistory(since: now, until: now, maxPoints: 720) },
+            { _ = try await store.loadUsageReport(since: now, until: now) }
+        ]
+        for check in checks {
+            let task = Task {
+                withUnsafeCurrentTask { $0?.cancel() }
+                try await check()
+            }
+            do {
+                try await task.value
+                XCTFail("Expected cancellation even when the query would have no results")
+            } catch is CancellationError {}
+        }
+        try await store.addSystemSample(.fixture(at: now, cpu: 77))
+        let points = try await store.loadSystemHistory(since: now, until: now, maxPoints: 1)
+        XCTAssertEqual(points.first?.cpuPercent, 77)
+    }
+
+    func testPurgeAndCacheReleasePreserveWALReadersAndSkipEmptyTruncate() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        try await store.addSystemSample(.fixture(at: now, cpu: 33))
+        let wal = fixture.databaseURL.path + "-wal"
+        func walSize() throws -> Int {
+            try XCTUnwrap(FileManager.default.attributesOfItem(atPath: wal)[.size] as? NSNumber).intValue
+        }
+        let initial = try walSize()
+        XCTAssertGreaterThan(initial, 0)
+        try await store.purge(olderThan: now)
+        XCTAssertEqual(try walSize(), initial)
+
+        var connection: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(fixture.databaseURL.path, &connection, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
+        let reader = try XCTUnwrap(connection)
+        defer { sqlite3_close(reader) }
+        XCTAssertEqual(sqlite3_exec(reader, "BEGIN; SELECT * FROM system_samples;", nil, nil, nil), SQLITE_OK)
+        try await store.purge(olderThan: now.addingTimeInterval(1))
+        try await store.releaseCachedPages()
+        var statement: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(reader, "SELECT COUNT(*) FROM system_samples;", -1, &statement, nil), SQLITE_OK)
+        let rows = try XCTUnwrap(statement)
+        defer { sqlite3_finalize(rows) }
+        XCTAssertEqual(sqlite3_step(rows), SQLITE_ROW)
+        XCTAssertEqual(sqlite3_column_int(rows, 0), 1, "existing reader retains its snapshot")
+        XCTAssertEqual(sqlite3_step(rows), SQLITE_DONE)
+        XCTAssertEqual(sqlite3_exec(reader, "COMMIT;", nil, nil, nil), SQLITE_OK)
+        try await store.checkpointAndTruncate()
+        XCTAssertEqual(try walSize(), 0)
+        let remaining = try await store.loadSystemHistory(since: now, until: now, maxPoints: 1)
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testStoresUsageAndBuildsDailyBatteryReport() async throws {
         let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)

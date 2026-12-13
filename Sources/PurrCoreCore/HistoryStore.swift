@@ -46,12 +46,18 @@ public actor HistoryStore {
         try Self.execute(on: handle, sql: "PRAGMA journal_mode=WAL;")
         try Self.execute(on: handle, sql: "PRAGMA synchronous=NORMAL;")
         try Self.execute(on: handle, sql: "PRAGMA temp_store=MEMORY;")
+        try Self.execute(on: handle, sql: "PRAGMA cache_size=-512;")
         try Self.execute(on: handle, sql: "PRAGMA busy_timeout=3000;")
         try Self.migrateSchema(on: handle)
     }
 
     deinit {
         sqlite3_close(database)
+    }
+
+    /// Return unused pages after browsing history without disturbing WAL readers.
+    public func releaseCachedPages() throws {
+        try execute("PRAGMA shrink_memory;")
     }
 
     public func addSystemSample(_ sample: SystemSnapshot) throws {
@@ -247,6 +253,7 @@ public actor HistoryStore {
         until: Date,
         calendar: Calendar = .autoupdatingCurrent
     ) throws -> UsageReport {
+        try Task.checkCancellation()
         let usageStatement = try prepare("""
         SELECT started_at, awake_seconds, battery_awake_seconds
         FROM usage_sessions
@@ -258,7 +265,7 @@ public actor HistoryStore {
         sqlite3_bind_double(usageStatement, 2, until.timeIntervalSince1970)
 
         var totals: [Date: (awake: TimeInterval, battery: TimeInterval)] = [:]
-        while sqlite3_step(usageStatement) == SQLITE_ROW {
+        while try nextRow(usageStatement) {
             let startedAt = Date(timeIntervalSince1970: sqlite3_column_double(usageStatement, 0))
             let day = calendar.startOfDay(for: startedAt)
             let current = totals[day] ?? (0, 0)
@@ -267,13 +274,13 @@ public actor HistoryStore {
                 current.battery + max(sqlite3_column_double(usageStatement, 2), 0)
             )
         }
-        try checkLastStep(usageStatement)
 
         let firstDay = calendar.startOfDay(for: since)
         let finalDay = calendar.startOfDay(for: until)
         var daily: [DailyUsagePoint] = []
         var day = firstDay
         while day <= finalDay {
+            try Task.checkCancellation()
             let values = totals[day] ?? (0, 0)
             daily.append(
                 DailyUsagePoint(
@@ -298,12 +305,11 @@ public actor HistoryStore {
         sqlite3_bind_double(batteryStatement, 1, until.timeIntervalSince1970)
 
         var batterySessions: [BatterySessionRecord] = []
-        while sqlite3_step(batteryStatement) == SQLITE_ROW {
+        while try nextRow(batteryStatement) {
             if let session = batterySession(from: batteryStatement) {
                 batterySessions.append(session)
             }
         }
-        try checkLastStep(batteryStatement)
 
         let today = daily.last(where: { calendar.isDate($0.day, inSameDayAs: until) })
         let active = batterySessions.first(where: { $0.endedAt == nil })
@@ -318,17 +324,23 @@ public actor HistoryStore {
     }
 
     public func purge(olderThan cutoff: Date) throws {
-        for table in ["system_samples", "process_samples", "task_markers"] {
-            let statement = try prepare("DELETE FROM \(table) WHERE timestamp < ?;")
+        var expired = false
+        for (table, column) in [("system_samples", "timestamp"), ("process_samples", "timestamp"),
+                                ("task_markers", "timestamp"), ("usage_sessions", "ended_at")] {
+            let statement = try prepare("DELETE FROM \(table) WHERE \(column) < ?;")
+            defer { sqlite3_finalize(statement) }
             sqlite3_bind_double(statement, 1, cutoff.timeIntervalSince1970)
             try stepDone(statement)
-            sqlite3_finalize(statement)
+            if sqlite3_changes(database) > 0 { expired = true }
         }
-        let usageStatement = try prepare("DELETE FROM usage_sessions WHERE ended_at < ?;")
-        sqlite3_bind_double(usageStatement, 1, cutoff.timeIntervalSince1970)
-        try stepDone(usageStatement)
-        sqlite3_finalize(usageStatement)
-        try execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        // Checkpoint deletions opportunistically. Never wait for a reader or another
+        // checkpointer at startup; termination still performs a checked TRUNCATE.
+        if expired {
+            let result = sqlite3_wal_checkpoint_v2(database, "main", SQLITE_CHECKPOINT_PASSIVE, nil, nil)
+            guard result == SQLITE_OK || result == SQLITE_BUSY else {
+                throw HistoryStoreError.sqlite(message: String(cString: sqlite3_errmsg(database)))
+            }
+        }
     }
 
     public func checkpointAndTruncate() throws {
@@ -370,6 +382,7 @@ public actor HistoryStore {
         """
 
     public func loadSystemHistory(since: Date, until: Date, maxPoints: Int) throws -> [HistoryPoint] {
+        try Task.checkCancellation()
         let safeMaxPoints = max(maxPoints, 1)
         let span = max(until.timeIntervalSince(since), 1)
         let bucketWidth = max(span / Double(safeMaxPoints), 1)
@@ -397,7 +410,7 @@ public actor HistoryStore {
         sqlite3_bind_double(statement, 5, until.timeIntervalSince1970)
 
         var points: [HistoryPoint] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try nextRow(statement) {
             let bucketTimestamp = since.timeIntervalSince1970
                 + Double(sqlite3_column_int64(statement, 0)) * bucketWidth
             let gpuPercent = sqlite3_column_type(statement, 2) == SQLITE_NULL
@@ -423,7 +436,6 @@ public actor HistoryStore {
                 )
             )
         }
-        try checkLastStep(statement)
         return points
     }
 
@@ -455,6 +467,7 @@ public actor HistoryStore {
     }
 
     public func loadTaskMarkers(since: Date, until: Date) throws -> [TaskMarker] {
+        try Task.checkCancellation()
         let sql = """
         SELECT id, source, task_id, label, kind, timestamp
         FROM task_markers
@@ -468,7 +481,7 @@ public actor HistoryStore {
         sqlite3_bind_double(statement, 2, until.timeIntervalSince1970)
 
         var markers: [TaskMarker] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while try nextRow(statement) {
             guard
                 let id = text(at: 0, in: statement),
                 let source = text(at: 1, in: statement),
@@ -489,7 +502,6 @@ public actor HistoryStore {
                 )
             )
         }
-        try checkLastStep(statement)
         return markers
     }
 
@@ -499,70 +511,95 @@ public actor HistoryStore {
         sortBy: ProcessHistorySort = .cpu,
         limit: Int = 12
     ) throws -> [ProcessGroupSample] {
-        let slotStatement = try prepare("""
-        SELECT COUNT(DISTINCT timestamp)
-        FROM process_samples
-        WHERE timestamp >= ? AND timestamp <= ?;
-        """)
-        defer { sqlite3_finalize(slotStatement) }
-        sqlite3_bind_double(slotStatement, 1, since.timeIntervalSince1970)
-        sqlite3_bind_double(slotStatement, 2, until.timeIntervalSince1970)
-        let totalSlots: Double
-        if sqlite3_step(slotStatement) == SQLITE_ROW {
-            totalSlots = Double(max(sqlite3_column_int64(slotStatement, 0), 1))
-        } else {
-            totalSlots = 1
-        }
-
-        let orderClause = sortBy == .memory
-            ? "MAX(resident_bytes) DESC, SUM(cpu_percent) DESC"
-            : "SUM(cpu_percent) DESC, MAX(resident_bytes) DESC"
-
-        let sql = """
-        SELECT group_key, MAX(display_name), MAX(explanation), MAX(category),
-               SUM(cpu_percent) / ?, MAX(resident_bytes), MAX(process_count),
-               MAX(resident_rss_bytes), MAX(phys_footprint_bytes)
+        try Task.checkCancellation()
+        // The timestamp index supplies ordered rows. Keep one accumulator per
+        // group, not the entire range in a SQLite GROUP BY temporary B-tree.
+        let statement = try prepare("""
+        SELECT timestamp, group_key, display_name, explanation, category,
+               cpu_percent, resident_bytes, process_count, resident_rss_bytes, phys_footprint_bytes
         FROM process_samples
         WHERE timestamp >= ? AND timestamp <= ?
-        GROUP BY group_key
-        ORDER BY \(orderClause)
-        LIMIT ?;
-        """
-        let statement = try prepare(sql)
+        ORDER BY timestamp;
+        """)
         defer { sqlite3_finalize(statement) }
-        sqlite3_bind_double(statement, 1, totalSlots)
-        sqlite3_bind_double(statement, 2, since.timeIntervalSince1970)
-        sqlite3_bind_double(statement, 3, until.timeIntervalSince1970)
-        sqlite3_bind_int(statement, 4, Int32(max(limit, 1)))
+        bind(since, to: 1, in: statement)
+        bind(until, to: 2, in: statement)
 
-        var samples: [ProcessGroupSample] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
-            guard
-                let key = text(at: 0, in: statement),
-                let name = text(at: 1, in: statement),
-                let explanation = text(at: 2, in: statement),
-                let categoryRaw = text(at: 3, in: statement),
-                let category = ProcessCategory(rawValue: categoryRaw)
-            else { continue }
+        // SQLite BINARY grouping distinguishes canonically equivalent UTF-8 keys.
+        var groups: [Data: ProcessAggregate] = [:]
+        var previousTimestamp: Double?
+        var slots = 0
+        while try nextRow(statement) {
+            let timestamp = sqlite3_column_double(statement, 0)
+            if previousTimestamp != timestamp {
+                slots += 1
+                previousTimestamp = timestamp
+            }
+            guard let key = sqlite3_column_text(statement, 1) else { continue }
+            let bytes = Data(bytes: key, count: Int(sqlite3_column_bytes(statement, 1)))
+            groups[bytes, default: ProcessAggregate()].include(statement)
+        }
 
-            samples.append(
-                ProcessGroupSample(
-                    groupKey: key,
-                    displayName: name,
-                    explanation: explanation,
-                    category: category,
-                    cpuPercent: sqlite3_column_double(statement, 4),
-                    residentBytes: UInt64(max(sqlite3_column_int64(statement, 5), 0)),
-                    processCount: Int(sqlite3_column_int(statement, 6)),
-                    residentRSSBytes: sqlite3_column_type(statement, 7) == SQLITE_NULL
-                        ? nil : UInt64(clamping: sqlite3_column_int64(statement, 7)),
-                    physicalFootprintBytes: sqlite3_column_type(statement, 8) == SQLITE_NULL
-                        ? nil : UInt64(clamping: sqlite3_column_int64(statement, 8))
-                )
+        try Task.checkCancellation()
+        let ranked = groups.sorted { lhs, rhs in
+            let a = lhs.value, b = rhs.value
+            if sortBy == .memory, a.resident != b.resident { return a.resident > b.resident }
+            if a.cpu != b.cpu { return a.cpu > b.cpu }
+            if a.resident != b.resident { return a.resident > b.resident }
+            return lhs.key.lexicographicallyPrecedes(rhs.key)
+        }
+        return ranked.prefix(max(limit, 1)).compactMap { key, group in
+            guard let name = group.name, let explanation = group.explanation,
+                  let category = group.category.flatMap(ProcessCategory.init(rawValue:)) else { return nil }
+            return ProcessGroupSample(
+                groupKey: String(decoding: key, as: UTF8.self), displayName: name,
+                explanation: explanation, category: category,
+                cpuPercent: group.cpu / Double(slots), residentBytes: UInt64(clamping: group.resident),
+                processCount: group.count, residentRSSBytes: group.rss, physicalFootprintBytes: group.footprint
             )
         }
-        try checkLastStep(statement)
-        return samples
+    }
+
+    private struct ProcessAggregate {
+        private static let compensatedSum = sqlite3_libversion_number() >= 3_043_000
+        var name, explanation, category: String?
+        var resident: Int64 = .min
+        var count = 0
+        var rss, footprint: UInt64?
+        private var sum = 0.0, correction = 0.0
+        var cpu: Double { sum + correction }
+
+        mutating func include(_ row: OpaquePointer) {
+            // Each MAX is independent; metadata need not come from the same row.
+            Self.updateTextMaximum(&name, row, 2)
+            Self.updateTextMaximum(&explanation, row, 3)
+            Self.updateTextMaximum(&category, row, 4)
+
+            // Match SQLite's compensated SUM of REAL inputs since SQLite 3.43.
+            let value = sqlite3_column_double(row, 5)
+            let next = sum + value
+            if Self.compensatedSum, next.isFinite {
+                correction += abs(sum) > abs(value) ? (sum - next) + value : (value - next) + sum
+            }
+            sum = next
+            resident = max(resident, sqlite3_column_int64(row, 6))
+            count = max(count, Int(sqlite3_column_int(row, 7)))
+            if sqlite3_column_type(row, 8) != SQLITE_NULL {
+                rss = max(rss ?? 0, UInt64(clamping: sqlite3_column_int64(row, 8)))
+            }
+            if sqlite3_column_type(row, 9) != SQLITE_NULL {
+                footprint = max(footprint ?? 0, UInt64(clamping: sqlite3_column_int64(row, 9)))
+            }
+        }
+
+        private static func updateTextMaximum(_ current: inout String?, _ row: OpaquePointer, _ column: Int32) {
+            guard let text = sqlite3_column_text(row, column) else { return }
+            let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(row, column)))
+            // BINARY collation, copying only when the maximum changes.
+            if current?.utf8.lexicographicallyPrecedes(bytes) != false {
+                current = String(decoding: bytes, as: UTF8.self)
+            }
+        }
     }
 
     public func databaseSizeBytes() -> UInt64 {
@@ -726,10 +763,12 @@ public actor HistoryStore {
         }
     }
 
-    private func checkLastStep(_ statement: OpaquePointer) throws {
-        let code = sqlite3_errcode(database)
-        guard code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW else {
-            throw HistoryStoreError.sqlite(message: String(cString: sqlite3_errmsg(database)))
+    private func nextRow(_ statement: OpaquePointer) throws -> Bool {
+        try Task.checkCancellation()
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw HistoryStoreError.sqlite(message: String(cString: sqlite3_errmsg(database)))
         }
     }
 

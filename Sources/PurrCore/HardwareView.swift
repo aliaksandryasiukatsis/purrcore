@@ -2,11 +2,6 @@ import AppKit
 import PurrCoreCore
 import SwiftUI
 
-private enum HardwareSelection: Equatable, Hashable {
-    case display(String)
-    case port(String)
-}
-
 private struct TopologyAnchorKey: PreferenceKey {
     static var defaultValue: [String: Anchor<CGPoint>] { [:] }
     static func reduce(value: inout [String: Anchor<CGPoint>], nextValue: () -> [String: Anchor<CGPoint>]) {
@@ -34,25 +29,7 @@ struct HardwareDashboard: View {
 
     init(model: AppModel) {
         self.model = model
-        let hw = model.hardware
-        let focus = model.requestedHardwareFocus
-        var initial: HardwareSelection?
-        if case let .display(id) = focus {
-            initial = .display(id)
-        } else if focus == .ports,
-           let usbC = hw.ports.first(where: { $0.portKind == .usbC && $0.isConnected })
-            ?? hw.ports.first(where: { $0.isConnected })
-            ?? hw.ports.first
-        {
-            initial = .port(usbC.id)
-        } else if let external = hw.displays.first(where: { !$0.isBuiltIn }) {
-            initial = external.matchedPortID.map { .port($0) } ?? .display(external.id)
-        } else if let connected = hw.ports.first(where: { $0.isConnected }) ?? hw.ports.first {
-            initial = .port(connected.id)
-        } else if let firstDisplay = hw.displays.first {
-            initial = .display(firstDisplay.id)
-        }
-        _selection = State(initialValue: initial)
+        _selection = State(initialValue: HardwareSelection.initial(in: model.hardware, focus: model.requestedHardwareFocus))
     }
 
     private var hardware: HardwareSnapshot { model.hardware }
@@ -61,7 +38,10 @@ struct HardwareDashboard: View {
         GeometryReader { proxy in
             let wideLayout = proxy.size.width >= 740
             Group {
-                if wideLayout {
+                if !model.hasHardwareSnapshot {
+                    ProgressView(tr("Собираю подробный срез…"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if wideLayout {
                     HStack(spacing: 0) {
                         leftColumn
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -86,60 +66,29 @@ struct HardwareDashboard: View {
         .id(appLanguage)
         .onAppear {
             syncHAFieldsFromModel()
-            if model.requestedHardwareFocus != nil || selection == nil {
+            if model.requestedHardwareFocus != nil || selection?.isPresent(in: hardware) != true {
                 applyInitialSelection()
             }
-            model.refreshHardware(force: false)
         }
         .onChange(of: model.requestedHardwareFocus) { _, newValue in
             guard newValue != nil else { return }
             applyInitialSelection()
         }
         .onChange(of: model.hardware) { _, _ in
-            if selection == nil {
+            if model.requestedHardwareFocus != nil || selection?.isPresent(in: hardware) != true {
                 applyInitialSelection()
             }
         }
     }
 
     private func applyInitialSelection() {
+        guard model.hasHardwareSnapshot else { return }
         let focus = model.requestedHardwareFocus
-        model.requestedHardwareFocus = nil
-
-        if case let .display(id) = focus {
-            selection = .display(id)
-            return
-        }
-        if focus == .peripherals {
-            peripheralsExpanded = true
-        } else if focus == .power {
-            powerExpanded = true
-        }
-
-        if focus == .ports {
-            if let usbC = hardware.ports.first(where: { $0.portKind == .usbC && $0.isConnected })
-                ?? hardware.ports.first(where: { $0.isConnected })
-                ?? hardware.ports.first
-            {
-                selection = .port(usbC.id)
-                return
-            }
-        }
-
-        if let external = hardware.displays.first(where: { !$0.isBuiltIn }) {
-            if let portID = external.matchedPortID {
-                selection = .port(portID)
-            } else {
-                selection = .display(external.id)
-            }
-            return
-        }
-
-        if let connected = hardware.ports.first(where: { $0.isConnected }) ?? hardware.ports.first {
-            selection = .port(connected.id)
-        } else if let firstDisplay = hardware.displays.first {
-            selection = .display(firstDisplay.id)
-        }
+        var pending = focus
+        selection = HardwareSelection.initial(in: hardware, consuming: &pending)
+        if pending != focus { model.requestedHardwareFocus = pending }
+        if focus == .peripherals { peripheralsExpanded = true }
+        if focus == .power { powerExpanded = true }
     }
 
     private func syncHAFieldsFromModel() {

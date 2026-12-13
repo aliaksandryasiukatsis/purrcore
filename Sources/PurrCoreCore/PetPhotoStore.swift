@@ -3,6 +3,21 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// A failed replacement can leave a usable reference on disk. Validation,
+/// unlike import, always describes the actual file, including its absence.
+package struct PetAssetState {
+    package private(set) var hasPhoto = false
+    package var photoError: String?
+    package var animationError: String?
+
+    package init() {}
+
+    package mutating func validatedPhoto(exists: Bool, error: String? = nil) {
+        hasPhoto = exists
+        photoError = error
+    }
+}
+
 /// Keeps only a small PNG thumbnail, without the source photo's metadata or path.
 public struct PetPhotoStore: Sendable {
     public static let maximumInputBytes = 20 * 1_024 * 1_024
@@ -14,6 +29,12 @@ public struct PetPhotoStore: Sendable {
     }
 
     public var referencePhotoURL: URL { directory.appendingPathComponent("photo.png") }
+
+    /// Called only by the reference editor. Verify the same data used by load()
+    /// without retaining a decoded image in the always-on monitor.
+    package func hasReadablePhoto() throws -> Bool {
+        try autoreleasepool { try load() != nil }
+    }
 
     public func load() throws -> CGImage? {
         guard FileManager.default.fileExists(atPath: referencePhotoURL.path) else { return nil }

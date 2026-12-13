@@ -20,6 +20,10 @@ Underneath sits a calm, native **RunCat alternative** and zero-root hardware mon
 
 ![PurrCore built-in Pet Studio](docs/screenshots/pet-studio.png)
 
+## New in v0.9.1 (build 23)
+
+PurrCore now loads hardware details on demand and releases the popover when it closes. The Dashboard streams process rankings from SQLite and loads only the history it needs. Charts leave gaps for unavailable readings and announce values with units.
+
 ## New in v0.9.0 (build 22)
 
 - **Watch until exit** from a process menu. The pet watches one PID at a time, even for a group. Cancel with ×. An exit gets a gentle nod (unless motion is reduced) and, with permission in the app, a notification. Exit doesn't imply success.

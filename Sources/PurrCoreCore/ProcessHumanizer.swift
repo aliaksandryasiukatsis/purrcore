@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ProcessHumanizer: Sendable {
@@ -134,6 +135,11 @@ public struct ProcessHumanizer: Sendable {
     public init() {}
 
     public func describe(executableName: String, path: String) -> ProcessDescriptor {
+        var names: [String: String] = [:]
+        return describe(executableName: executableName, path: path, applicationNames: &names)
+    }
+
+    func describe(executableName: String, path: String, applicationNames: inout [String: String]) -> ProcessDescriptor {
         let rawName = executableName.isEmpty ? URL(fileURLWithPath: path).lastPathComponent : executableName
         let lowerName = rawName.lowercased()
 
@@ -157,7 +163,7 @@ public struct ProcessHumanizer: Sendable {
         }
 
         let (helperExplanation, priority) = explanationAndPriority(for: rawName)
-        if let appName = outerApplicationName(in: path) {
+        if let appName = outerApplicationName(in: path, cache: &applicationNames) {
             return ProcessDescriptor(
                 groupKey: "app:\(slug(appName))",
                 displayName: appName,
@@ -177,24 +183,96 @@ public struct ProcessHumanizer: Sendable {
         )
     }
 
-    private func outerApplicationName(in path: String) -> String? {
+    private func outerApplicationName(in path: String, cache: inout [String: String]) -> String? {
         guard !path.isEmpty else { return nil }
-
-        let lowerPath = path.lowercased()
-        guard let marker = lowerPath.range(of: ".app/") else {
-            if lowerPath.hasSuffix(".app") {
+        guard let marker = path.range(of: ".app/", options: .caseInsensitive) else {
+            if path.suffix(4).lowercased() == ".app" {
                 return URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             }
             return nil
         }
 
-        let appPath = String(path[..<marker.upperBound]).dropLast()
-        let url = URL(fileURLWithPath: String(appPath))
-        let bundle = Bundle(url: url)
-        let bundleName = bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String
-            ?? bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String
-        return bundleName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            ?? url.deletingPathExtension().lastPathComponent
+        let appPath = String(path[..<marker.upperBound].dropLast())
+        if let cached = cache[appPath] { return cached }
+        let name = Self.applicationName(at: appPath)
+            ?? URL(fileURLWithPath: appPath).deletingPathExtension().lastPathComponent
+        if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+        cache[appPath] = name
+        return name
+    }
+
+    // Opening a Bundle for every external app populates process-wide CFBundle caches.
+    // Keep only the short display name. A localized value overrides the same key,
+    // but a base display name still wins over a localized CFBundleName.
+    private static func applicationName(at appPath: String) -> String? {
+        let directory = open(appPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else { return nil }
+        defer { close(directory) }
+        let modern = plist(in: directory, path: "Contents/Info.plist")
+        guard let info = modern ?? plist(in: directory, path: "Info.plist") else { return nil }
+        let localized = localizedInfo(in: directory, resourcesPath: modern == nil ? "." : "Contents/Resources",
+                                      development: info["CFBundleDevelopmentRegion"] as? String,
+                                      declared: info["CFBundleLocalizations"] as? [String] ?? [])
+        let display = (localized?["CFBundleDisplayName"] ?? info["CFBundleDisplayName"]) as? String
+        let name = display ?? ((localized?["CFBundleName"] ?? info["CFBundleName"]) as? String)
+        guard let name, name.utf8.count <= 1024 else { return nil }
+        return name.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    }
+
+    private static func localizedInfo(in directory: Int32, resourcesPath: String,
+                                      development: String?, declared: [String]) -> [String: Any]? {
+        let fd = openat(directory, resourcesPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard fd >= 0 else { return nil }
+        guard let resources = fdopendir(fd) else { close(fd); return nil }
+        defer { closedir(resources) }
+        if let base = plist(in: fd, path: "InfoPlist.strings") { return base }
+
+        // Compiled system apps may have no InfoPlist.strings at all. Ignore
+        // metadata (e.g. LocProvenance) and never use table keys as file paths.
+        let table = plist(in: fd, path: "InfoPlist.loctable") ?? [:]
+        var folders: [String] = []
+        for _ in 0..<4096 {
+            guard let entry = readdir(resources), folders.count < 256 else { break }
+            let length = Int(entry.pointee.d_namlen)
+            guard (7...80).contains(length) else { continue }
+            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(decoding: $0.prefix(length), as: UTF8.self)
+            }
+            guard name.hasSuffix(".lproj") else { continue }
+            folders.append(String(name.dropLast(6)))
+        }
+        // Bundle advertises locales through .lproj folders, CFBundleLocalizations
+        // and its development region, not arbitrary keys in the compiled table.
+        var languages = folders + declared.prefix(256).filter { $0.utf8.count <= 74 }
+        // Keep the main app's language preference (which can differ from the system's).
+        // If no language matches, Foundation falls back to the first entry.
+        if let development {
+            languages.removeAll { $0 == development }
+            languages.insert(development, at: 0)
+        }
+        guard !languages.isEmpty else { return nil }
+        var candidates = Bundle.preferredLocalizations(from: languages)
+        candidates.insert("Base", at: min(1, candidates.count))
+        if let development { candidates.append(development) }
+        for language in candidates {
+            if let info = table[language] as? [String: Any] { return info }
+            if folders.contains(language),
+               let info = plist(in: fd, path: "\(language).lproj/InfoPlist.strings") { return info }
+        }
+        return nil
+    }
+
+    private static func plist(in directory: Int32, path: String) -> [String: Any]? {
+        // Process metadata is untrusted. Never follow a link out of the app or block on a FIFO.
+        let fd = openat(directory, path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= 1_048_576 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.read(upToCount: Int(info.st_size)), data.count == info.st_size else { return nil }
+        return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
     }
 
     private func normalizedProcessName(_ rawName: String) -> String {

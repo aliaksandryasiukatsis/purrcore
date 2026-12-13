@@ -264,7 +264,7 @@ extension SSDHealthReader {
         var details: [String: [String: Any]] = [:]
         var filesystemStorage: [String: SSDSnapshot] = [:]
         for identifier in identifiers {
-            guard let detail = try? plist(["info", "-plist", identifier]),
+            guard let detail = try? autoreleasepool(invoking: { try plist(["info", "-plist", identifier]) }),
                   detail["DeviceIdentifier"] as? String == identifier else { continue }
             details[identifier] = detail
             guard let mount = ExternalSSDParsing.mount(detail["MountPoint"]),
@@ -289,7 +289,7 @@ extension SSDHealthReader {
         return try disks.compactMap { disk in
             guard let before = registry(disk) else { return nil }
             let info: [String: Any]
-            do { info = try plist(["info", "-plist", disk]) }
+            do { info = try autoreleasepool { try plist(["info", "-plist", disk]) } }
             catch {
                 // A hot-unplug is normal, but a failed probe of an attached disk is not an empty inventory.
                 guard registry(disk)?.id == before.id else { return nil }

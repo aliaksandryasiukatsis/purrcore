@@ -18,6 +18,32 @@ final class PetPhotoStoreTests: XCTestCase {
         try FileManager.default.removeItem(at: root)
     }
 
+    func testDeferredValidationDistinguishesAbsentValidAndCorruptReference() throws {
+        XCTAssertFalse(try store.hasReadablePhoto())
+        _ = try store.importPhoto(from: fixture(width: 32, height: 32))
+        XCTAssertTrue(try store.hasReadablePhoto())
+        try Data("not a PNG".utf8).write(to: store.referencePhotoURL)
+        XCTAssertThrowsError(try store.hasReadablePhoto())
+        try store.reset()
+        XCTAssertFalse(try store.hasReadablePhoto())
+    }
+
+    func testSuccessfulRevalidationClearsOnlyThePhotoError() throws {
+        var assets = PetAssetState()
+        assets.animationError = "Broken strip"
+        for exists in [true, false] {
+            assets.validatedPhoto(exists: false, error: "Corrupt reference")
+            XCTAssertFalse(assets.hasPhoto)
+            XCTAssertNotNil(assets.photoError)
+            if exists { _ = try store.importPhoto(from: fixture(width: 32, height: 32)) }
+            else { try store.reset() }
+            assets.validatedPhoto(exists: try store.hasReadablePhoto())
+            XCTAssertEqual(assets.hasPhoto, exists)
+            XCTAssertNil(assets.photoError)
+            XCTAssertEqual(assets.animationError, "Broken strip")
+        }
+    }
+
     func testImportDownsamplesAndRemovesSourceMetadata() throws {
         let source = try fixture(width: 1_200, height: 600, metadata: [
             kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "Private fixture author"],

@@ -1166,7 +1166,7 @@ public final class HardwareInspector: @unchecked Sendable {
 
     public func sample(externalPlug: HomeAssistantPlugReading? = nil, now: Date = Date()) -> HardwareSnapshot {
         let portResult = readPortsAndDisplayLinks()
-        let displays = readDisplays(dpLinks: portResult.displayLinks)
+        let displays = autoreleasepool { readDisplays(dpLinks: portResult.displayLinks) }
         let peripherals = readPeripherals(now: now)
         let power = readBuiltInPower()
         let identity = readMacIdentity(hasBattery: {
@@ -1796,11 +1796,11 @@ public final class HardwareInspector: @unchecked Sendable {
     // MARK: - IOKit Helpers
 
     private func readProperties(of entry: io_registry_entry_t) -> [String: Any]? {
-        var props: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let dict = props?.takeRetainedValue() as? [String: Any]
-        else { return nil }
-        return dict
+        autoreleasepool {
+            var props: Unmanaged<CFMutableDictionary>?
+            guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS else { return nil }
+            return props?.takeRetainedValue() as? [String: Any]
+        }
     }
 
     private func className(of entry: io_registry_entry_t) -> String {

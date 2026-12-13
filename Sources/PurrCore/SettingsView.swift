@@ -134,7 +134,7 @@ struct SettingsView: View {
                     }
                 }
 
-                if let error = model.petPhotoError {
+                if let error = model.petAssets.animationError ?? model.petAssets.photoError {
                     Text(error)
                         .font(.caption)
                         .foregroundStyle(.orange)

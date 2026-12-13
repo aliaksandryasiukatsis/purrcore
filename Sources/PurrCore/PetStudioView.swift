@@ -55,6 +55,7 @@ struct PetStudioView: View {
             reprocessCurrentSource(debounce: true)
         }
         .onAppear {
+            model.validatePetPhoto()
             if processingTask?.isCancelled == true {
                 isLoadingSource = false
                 if sourceFrames.isEmpty { processingTask = nil }
@@ -338,9 +339,12 @@ struct PetStudioView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            if promptTarget == .localAgent, let error = model.petAssets.photoError {
+                Text(error).font(.caption).foregroundStyle(.orange)
+            }
             HStack(spacing: 8) {
                 if promptTarget == .localAgent {
-                    Button(model.petPhoto == nil ? tr("Выбрать фото-референс…") : tr("Заменить фото…")) {
+                    Button(!model.petAssets.hasPhoto ? tr("Выбрать фото-референс…") : tr("Заменить фото…")) {
                         chooseReferencePhoto()
                     }
                     .controlSize(.small)
@@ -356,7 +360,7 @@ struct PetStudioView: View {
                     }
                 }
                 .controlSize(.small)
-                .disabled(promptTarget == .localAgent && model.petPhoto == nil)
+                .disabled(promptTarget == .localAgent && !model.petAssets.hasPhoto)
 
                 Spacer()
             }
@@ -539,7 +543,7 @@ struct PetStudioView: View {
                         .controlSize(.small)
                 }
 
-                if let errorMessage {
+                if let errorMessage = errorMessage ?? model.petAssets.animationError {
                     Label(errorMessage, systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.orange)

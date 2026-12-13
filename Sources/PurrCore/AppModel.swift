@@ -68,14 +68,6 @@ enum AppDefaults {
     }
 }
 
-enum HardwareFocusArea: Equatable, Sendable {
-    case displays
-    case display(String)
-    case ports
-    case peripherals
-    case power
-}
-
 enum ActiveSurface: Hashable {
     case popover
     case dashboard
@@ -348,7 +340,7 @@ final class NetworkServicesState: ObservableObject {
 @MainActor
 final class AppModel: ObservableObject {
     @Published private(set) var snapshot = SystemSnapshot.empty
-    @Published private(set) var historyPoints: [HistoryPoint] = []
+    private var historyPoints: [HistoryPoint] = []
     @Published private(set) var taskMarkers: [TaskMarker] = []
     @Published private(set) var historicalCPUProcessGroups: [ProcessGroupSample] = []
     @Published private(set) var historicalMemoryProcessGroups: [ProcessGroupSample] = []
@@ -391,24 +383,28 @@ final class AppModel: ObservableObject {
     var hasInternalBattery: Bool {
         battery != nil
     }
-    @Published private(set) var petPhoto: NSImage?
+    @Published private(set) var petAssets = PetAssetState()
+    private var photoValidation: Task<Void, Never>?
     @Published private(set) var petAnimation: [CGImage]?
     @Published private(set) var importingPetAsset = false
-    @Published private(set) var petPhotoError: String?
-    @Published private(set) var historyError: String?
+    @Published private var storageError: String?
+    func isLoading(_ read: MonitorDemand.Read) -> Bool { reads[read] != nil }
+    func error(for read: MonitorDemand.Read) -> String? { requests[errorFor: read] ?? storageError }
     @Published var selectedRange: HistoryRange = .day {
         didSet {
-            if activeSurfaces.contains(.dashboard) {
-                refreshDisplayedHistory()
-                Task { await reloadHistory(includeChartHistory: true) }
-            }
+            guard oldValue != selectedRange else { return }
+            historyPoints = []
+            taskMarkers = []
+            historicalCPUProcessGroups = []
+            historicalMemoryProcessGroups = []
+            updateHistory(refresh: [.charts, .taskMarkers, .historicalCPU, .historicalMemory])
         }
     }
 
     private let sampler = SystemSampler()
     private let ssdHealthReader = SSDHealthReader()
-    private let hardwareInspector = HardwareInspector()
-    private let haPowerClient = HomeAssistantPowerClient()
+    private lazy var hardwareInspector = HardwareInspector()
+    private lazy var haPowerClient = HomeAssistantPowerClient()
     private let usageLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PurrCore", category: "Usage")
     private let store: HistoryStore?
     private let petPhotoStore: PetPhotoStore?
@@ -416,13 +412,19 @@ final class AppModel: ObservableObject {
     private var usageTracker = UsageTracker()
     private var livePoints: [HistoryPoint] = []
     private var cachedDisplayedHistory: [HistoryPoint] = []
-    private var historyReloadRevision = 0
+    private static let chartPointLimit = 720
+    @Published private var projectedHistory = HistorySeries()
+    var hasChartConsumer: Bool { requests.active.contains(.charts) }
+    var chartSeries: HistorySeries { error(for: .charts) == nil ? projectedHistory : HistorySeries() }
+    private var demand = MonitorDemand()
+    @Published private var requests = HistoryRequests()
+    private var reads: [MonitorDemand.Read: Task<Void, Never>] = [:]
     private var monitorTask: Task<Void, Never>?
     private var lastSSDHealthRefresh = Date.distantPast
     private var lastHardwareRefresh = Date.distantPast
-    private var ssdHealthRevision = 0
-    private var ssdRefreshPending = false
-    private var ssdHealthNeedsRefresh = false
+    private var ssdGate = SSDRefreshGate()
+    private var hardwareRevision = 0
+    var hasHardwareSnapshot: Bool { hardware.capturedAt != .distantPast }
     private var ssdDebounceTask: Task<Void, Never>?
     private var diskObserver: SSDDiskObserver?
     private var isPreparingForTermination = false
@@ -448,34 +450,25 @@ final class AppModel: ObservableObject {
     }
 
     private var hasVisibleHistorySurface: Bool {
-        activeSurfaces.contains(.dashboard) || activeSurfaces.contains(.popover) || activeSurfaces.contains(.settings)
+        !requests.active.isEmpty
     }
 
     init() {
         AppDefaults.register()
         petPhotoStore = (try? RuntimePaths.applicationSupportDirectory()).map(PetPhotoStore.init)
         petAnimationStore = (try? RuntimePaths.applicationSupportDirectory()).map(PetAnimationStore.init)
-        if let petPhotoStore {
-            do {
-                if let image = try petPhotoStore.load() {
-                    petPhoto = NSImage(cgImage: image, size: .zero)
-                }
-            } catch {
-                petPhotoError = tr(error.localizedDescription)
-            }
+        do {
+            store = try HistoryStore(url: RuntimePaths.historyDatabaseURL())
+        } catch {
+            store = nil
+            storageError = tr(error.localizedDescription)
         }
         if let petAnimationStore {
             do {
                 petAnimation = try petAnimationStore.load()
             } catch {
-                petPhotoError = tr(error.localizedDescription)
+                petAssets.animationError = tr(error.localizedDescription)
             }
-        }
-        do {
-            store = try HistoryStore(url: RuntimePaths.historyDatabaseURL())
-        } catch {
-            store = nil
-            historyError = tr(error.localizedDescription)
         }
         battery = StorageAndPowerSampler.sampleBattery()
         if let data = UserDefaults.standard.data(forKey: Self.dockBaselineDefaultsKey),
@@ -491,13 +484,13 @@ final class AppModel: ObservableObject {
         diskObserver = SSDDiskObserver { [weak self] kind in
             self?.handleExternalDiskChange(kind)
         }
-        refreshSSDHealth()
-        refreshHardware(force: true)
         start()
     }
 
     deinit {
         monitorTask?.cancel()
+        photoValidation?.cancel()
+        for task in reads.values { task.cancel() }
         ssdDebounceTask?.cancel()
     }
 
@@ -527,41 +520,85 @@ final class AppModel: ObservableObject {
     }
 
     func setSurface(_ surface: ActiveSurface, active: Bool) {
-        if active {
-            let inserted = activeSurfaces.insert(surface).inserted
-            switch surface {
-            case .dashboard:
+        let changed = active ? activeSurfaces.insert(surface).inserted : activeSurfaces.remove(surface) != nil
+        switch surface {
+        case .dashboard:
+            if active {
                 forceProcessSampleNextTick = true
-                refreshDisplayedHistory()
-                refreshHardware(force: false)
-                Task { await reloadHistory(includeChartHistory: true) }
-            case .popover:
+                demand.section = requestedDashboardSection ?? .overview
+            } else {
+                demand.section = nil
+                demand.dashboardVisible = false
+                if changed, let store { Task { try? await store.releaseCachedPages() } }
+            }
+        case .popover:
+            demand.popover = active
+            if active {
                 forceProcessSampleNextTick = true
                 ssd = StorageAndPowerSampler.sampleSSD()
-                refreshHardware(force: false)
-                Task { await reloadHistory(includeChartHistory: false) }
-            case .settings:
-                Task { await reloadHistory(includeChartHistory: false) }
-                refreshSSDHealthIfStale(threshold: 15)
-            case .ssdHealth:
-                refreshSSDHealthIfStale(threshold: 15)
+                refreshHardware()
             }
-            if inserted, surface == .popover || surface == .dashboard {
-                battery = StorageAndPowerSampler.sampleBattery()
+        case .settings:
+            demand.settings = active
+            if active { validatePetPhoto() }
+        case .ssdHealth:
+            break
+        }
+        if active, changed, surface == .popover || surface == .dashboard {
+            battery = StorageAndPowerSampler.sampleBattery()
+        }
+        if surface == .settings || surface == .ssdHealth {
+            if active { refreshSSDHealthIfStale(threshold: 15) }
+            if !isSSDSurfaceActive {
+                ssdDebounceTask?.cancel()
+                ssdDebounceTask = nil
             }
-        } else {
-            activeSurfaces.remove(surface)
+        }
+        updateHistory()
+    }
+
+    func setDashboardContext(visible: Bool? = nil, section: DashboardSection? = nil) {
+        guard activeSurfaces.contains(.dashboard) else { return }
+        if let visible { demand.dashboardVisible = visible }
+        if let section { demand.section = section }
+        if demand.hardwareVisible { refreshHardware() }
+        updateHistory()
+    }
+
+    func setHistoricalProcesses(_ active: Bool, section: DashboardSection) {
+        guard demand.section == section else { return }
+        demand.historical = active
+        updateHistory()
+    }
+
+    // Only consumers need to know whether a reference can be opened. Decode it
+    // off the main thread for validation, then discard the pixels immediately.
+    func validatePetPhoto() {
+        guard let petPhotoStore, photoValidation == nil, !importingPetAsset else { return }
+        photoValidation = Task { [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                Result { try petPhotoStore.hasReadablePhoto() }
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.photoValidation = nil
+            switch result {
+            case .success(let exists): self.petAssets.validatedPhoto(exists: exists)
+            case .failure(let error):
+                self.petAssets.validatedPhoto(exists: false, error: tr(error.localizedDescription))
+            }
         }
     }
 
     func importPetPhoto(from url: URL) {
         guard !importingPetAsset else { return }
         guard let petPhotoStore else {
-            petPhotoError = tr("Не удалось открыть локальное хранилище фото.")
+            petAssets.photoError = tr("Не удалось открыть локальное хранилище фото.")
             return
         }
+        photoValidation?.cancel()
+        photoValidation = nil
         importingPetAsset = true
-        petPhotoError = nil
+        petAssets.photoError = nil
         Task { @MainActor in
             let scopedAccess = url.startAccessingSecurityScopedResource()
             defer {
@@ -569,12 +606,12 @@ final class AppModel: ObservableObject {
                 importingPetAsset = false
             }
             do {
-                let image = try await Task.detached(priority: .userInitiated) {
-                    try petPhotoStore.importPhoto(from: url)
+                try await Task.detached(priority: .userInitiated) {
+                    _ = try petPhotoStore.importPhoto(from: url)
                 }.value
-                petPhoto = NSImage(cgImage: image, size: .zero)
+                petAssets.validatedPhoto(exists: true)
             } catch {
-                petPhotoError = tr(error.localizedDescription)
+                petAssets.photoError = tr(error.localizedDescription)
             }
         }
     }
@@ -582,7 +619,7 @@ final class AppModel: ObservableObject {
     func importPetAnimation(from url: URL) {
         guard !importingPetAsset, let petAnimationStore else { return }
         importingPetAsset = true
-        petPhotoError = nil
+        petAssets.animationError = nil
         Task { @MainActor in
             let scopedAccess = url.startAccessingSecurityScopedResource()
             defer {
@@ -595,7 +632,7 @@ final class AppModel: ObservableObject {
                 }.value
                 petAnimation = processed.frames
             } catch {
-                petPhotoError = tr(error.localizedDescription)
+                petAssets.animationError = tr(error.localizedDescription)
             }
         }
     }
@@ -603,7 +640,7 @@ final class AppModel: ObservableObject {
     func applyProcessedPet(_ processed: PetProcessedSprite) async throws {
         guard let petAnimationStore else { throw PetAnimationError.invalidImage }
         importingPetAsset = true
-        petPhotoError = nil
+        petAssets.animationError = nil
         defer { importingPetAsset = false }
         let frames = try await Task.detached(priority: .userInitiated) {
             try petAnimationStore.saveProcessedAnimation(processed)
@@ -616,9 +653,9 @@ final class AppModel: ObservableObject {
         do {
             try petAnimationStore.reset()
             petAnimation = nil
-            petPhotoError = nil
+            petAssets.animationError = nil
         } catch {
-            petPhotoError = tr(error.localizedDescription)
+            petAssets.animationError = tr(error.localizedDescription)
         }
     }
 
@@ -626,10 +663,11 @@ final class AppModel: ObservableObject {
         guard !importingPetAsset, let petPhotoStore else { return }
         do {
             try petPhotoStore.reset()
-            petPhoto = nil
-            petPhotoError = nil
+            photoValidation?.cancel()
+            photoValidation = nil
+            petAssets.validatedPhoto(exists: false)
         } catch {
-            petPhotoError = tr(error.localizedDescription)
+            petAssets.photoError = tr(error.localizedDescription)
         }
     }
 
@@ -640,89 +678,102 @@ final class AppModel: ObservableObject {
 
     /// Optional prompt for file-aware local AI agents (Codex, Claude Code, Antigravity, etc.).
     var petGenerationPrompt: String? {
-        guard petPhoto != nil, let petPhotoStore else { return nil }
+        guard petAssets.hasPhoto, let petPhotoStore else { return nil }
         return tr("Создай бегущего питомца для PurrCore. Фото-референс на этом Mac:\n%@\n\nИспользуй фото как референс внешности, сохрани окрас, пропорции и особенности питомца.\nСоздай горизонтальный спрайтшит PNG (формат 16:9 или 2:1): сетка 4 столбца × 2 строки (8 равных ячеек) в строгом порядке чтения на прозрачном либо чистом однотонном фоне (не шахматка).\n8 плавно перетекающих фаз одного циклического бега вправо (кадр 8 плавно замыкается на кадр 1): 1 — толчок, 2 — разгон, 3 — вытянутый полёт, 4 — вынос передних лап, 5 — опора, 6 — группировка, 7 — поджим, 8 — выход на толчок.\nВ каждом кадре одинаковый масштаб тела и головы, фиксированная боковая камера, чёткий контур и свободные поля внутри ячеек.\nБез текста, цифр, сетки, рамок, теней, земли и других животных.\nСохрани готовый файл и укажи путь для импорта в студию питомца PurrCore.", String(describing: petPhotoStore.referencePhotoURL.path))
     }
 
     func showPetReferenceInFinder() {
-        guard petPhoto != nil, let petPhotoStore else { return }
+        guard petAssets.hasPhoto, let petPhotoStore else { return }
         NSWorkspace.shared.activateFileViewerSelecting([petPhotoStore.referencePhotoURL])
     }
 
-    var displayedHistory: [HistoryPoint] {
-        cachedDisplayedHistory
+    var displayedHistory: [HistoryPoint] { cachedDisplayedHistory }
+
+    var taskHistory: [HistoryPoint] {
+        guard error(for: .charts) == nil, !isLoading(.charts) || !historyPoints.isEmpty else { return [] }
+        return cachedDisplayedHistory
     }
 
     private func refreshDisplayedHistory() {
+        guard requests.active.contains(.charts) else { return }
         let until = Date()
         cachedDisplayedHistory = HistoryPoint.mergedAndDownsampled(
             stored: historyPoints,
             live: livePoints,
             since: until.addingTimeInterval(-Double(selectedRange.rawValue)),
             until: until,
-            maximumCount: 720
+            maximumCount: Self.chartPointLimit
         )
+        let bucketWidth = Double(selectedRange.rawValue) / Double(Self.chartPointLimit)
+        projectedHistory = HistorySeries(cachedDisplayedHistory, bucketWidth: bucketWidth)
     }
 
-    func reloadHistory(includeChartHistory: Bool = true) async {
-        guard let store else { return }
-        historyReloadRevision += 1
-        let revision = historyReloadRevision
-        let range = selectedRange
-        let now = Date()
-        let since = now.addingTimeInterval(-Double(range.rawValue))
-        let calendar = Calendar.autoupdatingCurrent
-        let usageSince = calendar.date(
-            byAdding: .day,
-            value: -6,
-            to: calendar.startOfDay(for: now)
-        ) ?? now.addingTimeInterval(-6 * 86_400)
-
-        do {
-            async let size = store.databaseSizeBytes()
-            async let usage = store.loadUsageReport(
-                since: usageSince,
-                until: now,
-                calendar: calendar
-            )
-
-            if includeChartHistory {
-                let systemUntil = livePoints.first.map {
-                    Date(timeIntervalSince1970: $0.timestamp.timeIntervalSince1970.nextDown)
-                } ?? now
-                async let points: [HistoryPoint] = systemUntil >= since
-                    ? store.loadSystemHistory(since: since, until: systemUntil, maxPoints: 720)
-                    : []
-                async let markers = store.loadTaskMarkers(since: since, until: now)
-                async let cpuProcesses = store.loadTopProcessGroups(since: since, until: now, sortBy: .cpu, limit: 16)
-                async let memProcesses = store.loadTopProcessGroups(since: since, until: now, sortBy: .memory, limit: 16)
-
-                let loadedPoints = try await points
-                let loadedMarkers = try await markers
-                let loadedCPUProcesses = try await cpuProcesses
-                let loadedMemProcesses = try await memProcesses
-                let loadedSize = await size
-                let loadedUsage = try await usage
-                guard revision == historyReloadRevision, selectedRange == range else { return }
-                historyPoints = loadedPoints
-                taskMarkers = loadedMarkers
-                historicalCPUProcessGroups = loadedCPUProcesses
-                historicalMemoryProcessGroups = loadedMemProcesses
-                databaseSizeBytes = loadedSize
-                usageReport = loadedUsage
-                historyError = nil
-                refreshDisplayedHistory()
-            } else {
-                let loadedSize = await size
-                let loadedUsage = try await usage
-                guard revision == historyReloadRevision else { return }
-                databaseSizeBytes = loadedSize
-                usageReport = loadedUsage
-                historyError = nil
+    private func updateHistory(refresh: Set<MonitorDemand.Read> = []) {
+        let changed = requests.update(demand.reads, refresh: refresh)
+        for read in changed {
+            reads.removeValue(forKey: read)?.cancel()
+            guard let revision = requests.revision(read) else {
+                switch read {
+                case .historicalCPU: historicalCPUProcessGroups = []
+                case .historicalMemory: historicalMemoryProcessGroups = []
+                case .taskMarkers: taskMarkers = []
+                case .charts:
+                    historyPoints = []
+                    cachedDisplayedHistory = []
+                    projectedHistory = HistorySeries()
+                case .usage, .databaseSize: break
+                }
+                continue
             }
-        } catch {
-            guard revision == historyReloadRevision else { return }
-            historyError = tr(error.localizedDescription)
+            if read == .charts && historyPoints.isEmpty { refreshDisplayedHistory() }
+            guard let store else { continue }
+            let now = Date()
+            let since = now.addingTimeInterval(-Double(selectedRange.rawValue))
+            let systemUntil = livePoints.first.map {
+                Date(timeIntervalSince1970: $0.timestamp.timeIntervalSince1970.nextDown)
+            } ?? now
+            reads[read] = Task { [weak self] in
+                guard !Task.isCancelled else { return }
+                do {
+                    let publish: (AppModel) -> Void
+                    switch read {
+                    case .usage:
+                        let calendar = Calendar.autoupdatingCurrent
+                        let start = calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now))
+                            ?? now.addingTimeInterval(-6 * 86_400)
+                        let usage = try await store.loadUsageReport(since: start, until: now, calendar: calendar)
+                        publish = { $0.usageReport = usage }
+                    case .databaseSize:
+                        let size = await store.databaseSizeBytes()
+                        publish = { $0.databaseSizeBytes = size }
+                    case .charts:
+                        let points = systemUntil >= since
+                            ? try await store.loadSystemHistory(since: since, until: systemUntil, maxPoints: Self.chartPointLimit) : []
+                        publish = { $0.historyPoints = points; $0.refreshDisplayedHistory() }
+                    case .taskMarkers:
+                        let markers = try await store.loadTaskMarkers(since: since, until: now)
+                        publish = { $0.taskMarkers = markers }
+                    case .historicalCPU, .historicalMemory:
+                        let groups = try await store.loadTopProcessGroups(since: since, until: now,
+                            sortBy: read == .historicalCPU ? .cpu : .memory, limit: 16)
+                        publish = {
+                            if read == .historicalCPU { $0.historicalCPUProcessGroups = groups }
+                            else { $0.historicalMemoryProcessGroups = groups }
+                        }
+                    }
+                    guard !Task.isCancelled, let self, self.requests.revision(read) == revision else { return }
+                    publish(self)
+                    // A successful database reload recovers from transient write/restore errors.
+                    // File-size probes do not establish that the history tables are readable.
+                    if read != .databaseSize, self.storageError != nil { self.storageError = nil }
+                    if self.requests[errorFor: read] != nil { self.requests[errorFor: read] = nil }
+                    self.reads[read] = nil
+                } catch {
+                    guard !Task.isCancelled, let self, self.requests.revision(read) == revision else { return }
+                    self.requests[errorFor: read] = tr(error.localizedDescription)
+                    self.reads[read] = nil
+                }
+            }
         }
     }
 
@@ -744,7 +795,11 @@ final class AppModel: ObservableObject {
         battery = currentBattery
         usageTracker.resume(at: .now, battery: currentBattery)
         usageLogger.info("System wake: started awake segment")
-        refreshHardware(force: true)
+        hardwareRevision += 1
+        lastHardwareRefresh = .distantPast
+        hardware = .empty
+        updateDiagnosticVerdict(now: .now)
+        if demand.hardwareVisible || demand.popover { refreshHardware() }
         Task { [weak self] in
             guard let self else { return }
             await self.persistUsage(reload: self.hasVisibleHistorySurface)
@@ -766,6 +821,7 @@ final class AppModel: ObservableObject {
         hardwareLoading = true
         lastHardwareRefresh = .now
 
+        let revision = hardwareRevision
         let inspector = hardwareInspector
         let config = haPowerConfig
         let client = haPowerClient
@@ -777,13 +833,20 @@ final class AppModel: ObservableObject {
             let sampled = await Task.detached(priority: .utility) {
                 inspector.sample(externalPlug: nil)
             }.value
-            let resolvedPlug = await plugReading
             guard let self else { return }
+            // A slow optional network sensor must not hold the first local topology hostage.
+            if revision == self.hardwareRevision, !self.hasHardwareSnapshot {
+                self.hardware = sampled
+                self.updateDiagnosticVerdict(now: sampled.capturedAt)
+            }
+            let resolvedPlug = await plugReading
             self.hardwareLoading = false
-            guard config == self.haPowerConfig else {
-                self.refreshHardware(force: true)
+            guard revision == self.hardwareRevision, config == self.haPowerConfig else {
+                self.lastHardwareRefresh = .distantPast
+                if self.demand.hardwareVisible || self.demand.popover { self.refreshHardware(force: true) }
                 return
             }
+            if resolvedPlug == nil, self.hardware.capturedAt == sampled.capturedAt { return }
             let combined = HardwareSnapshot(
                 capturedAt: sampled.capturedAt,
                 displays: sampled.displays,
@@ -815,6 +878,7 @@ final class AppModel: ObservableObject {
 
     func saveHomeAssistantPowerConfig(_ config: HomeAssistantPlugConfig, token: String?) -> Bool {
         if let token, !HomeAssistantTokenStore.saveToken(token, origin: config.baseURL) { return false }
+        hardwareRevision += 1
         haPowerConfig = config
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: Self.haPowerConfigDefaultsKey)
@@ -859,7 +923,12 @@ final class AppModel: ObservableObject {
         clearProcessWatch()
         networkServices.setServicesContext(visible: false)
         monitorTask?.cancel()
+        photoValidation?.cancel()
+        for task in reads.values { task.cancel() }
+        reads.removeAll()
+        photoValidation = nil
         ssdDebounceTask?.cancel()
+        ssdDebounceTask = nil
         let currentBattery = StorageAndPowerSampler.sampleBattery()
         battery = currentBattery
         usageTracker.suspend(at: .now, battery: currentBattery)
@@ -896,6 +965,7 @@ final class AppModel: ObservableObject {
         hasPreparedForTermination = false
         terminationWaiters.removeAll()
         usageTracker.resume(at: .now, battery: StorageAndPowerSampler.sampleBattery())
+        if demand.settings { validatePetPhoto() }
         start()
     }
 
@@ -909,30 +979,28 @@ final class AppModel: ObservableObject {
     }
 
     func refreshSSDHealthIfStale(threshold: TimeInterval) {
-        if ssdHealth == nil || ssdHealthNeedsRefresh || Date().timeIntervalSince(lastSSDHealthRefresh) >= threshold {
-            refreshSSDHealth()
-        }
+        let stale = ssdHealth == nil || Date().timeIntervalSince(lastSSDHealthRefresh) >= threshold
+        if ssdGate.start(stale: stale, manual: false) { runSSDHealthProbe() }
     }
 
     func refreshSSDHealth() {
-        guard !ssdHealthLoading else {
-            ssdRefreshPending = true
-            return
-        }
+        if ssdGate.start(stale: false, manual: true) { runSSDHealthProbe() }
+    }
+
+    private func runSSDHealthProbe() {
         ssdHealthLoading = true
-        ssdHealthNeedsRefresh = false
         ssdHealthError = nil
         externalSSDHealthError = nil
         lastSSDHealthRefresh = .now
         let reader = ssdHealthReader
-        let revision = ssdHealthRevision
 
         Task { [weak self] in
             let results = await Task.detached(priority: .utility) {
                 (Result { try reader.read() }, Result { try reader.readExternalDisks() })
             }.value
             guard let self else { return }
-            if revision == ssdHealthRevision {
+            let result = ssdGate.finish()
+            if result.publish {
                 switch results.0 {
                 case .success(let health): ssdHealth = health
                 case .failure(let error):
@@ -947,35 +1015,22 @@ final class AppModel: ObservableObject {
                 }
             }
             ssdHealthLoading = false
-            if ssdRefreshPending {
-                ssdRefreshPending = false
-                if isSSDSurfaceActive {
-                    refreshSSDHealth()
-                } else {
-                    ssdHealthNeedsRefresh = true
-                }
+            if result.refresh, isSSDSurfaceActive, ssdDebounceTask == nil {
+                refreshSSDHealthIfStale(threshold: 15)
             }
         }
     }
 
     private func handleExternalDiskChange(_ kind: DiskChangeKind) {
-        if kind == .disappeared {
-            ssdHealthRevision += 1
-            externalSSDHealth = []
-        }
-        guard isSSDSurfaceActive else {
-            ssdHealthNeedsRefresh = true
-            return
-        }
+        ssdGate.invalidate()
+        if kind == .disappeared { externalSSDHealth = [] }
+        guard isSSDSurfaceActive else { return }
         ssdDebounceTask?.cancel()
         ssdDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled, let self else { return }
-            if self.ssdHealthLoading {
-                self.ssdRefreshPending = true
-            } else {
-                self.refreshSSDHealth()
-            }
+            self.ssdDebounceTask = nil
+            if self.isSSDSurfaceActive { self.refreshSSDHealthIfStale(threshold: 15) }
         }
     }
 
@@ -992,25 +1047,20 @@ final class AppModel: ObservableObject {
 
         while !Task.isCancelled {
             let historyEnabled = UserDefaults.standard.bool(forKey: AppDefaults.historyEnabled)
-            let processInterval = max(UserDefaults.standard.integer(forKey: AppDefaults.detailedProcessInterval), 5)
+            let interval = UserDefaults.standard.integer(forKey: AppDefaults.detailedProcessInterval)
+            let alerts = UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled)
             let shouldPersistProcesses = historyEnabled && tick > 0 && tick.isMultiple(of: 60)
-            let includeProcesses: Bool
-            if tick == 0 || tick == 1 || forceProcessSampleNextTick || shouldPersistProcesses {
-                includeProcesses = true
-                forceProcessSampleNextTick = false
-            } else if isProcessSurfaceActive {
-                includeProcesses = tick.isMultiple(of: processInterval)
-            } else {
-                includeProcesses = false
-            }
-
-            let sampled = await sampler.sample(includeProcesses: includeProcesses)
+            let schedule = ProcessSamplingSchedule(tick: tick, interval: interval,
+                needsLeaders: isProcessSurfaceActive || alerts, forced: forceProcessSampleNextTick)
+            forceProcessSampleNextTick = false
+            let includeProcesses = schedule.includeProcesses || shouldPersistProcesses
+            let sampled = await sampler.sample(includeProcesses: includeProcesses, processBaselineOnly: schedule.baselineOnly)
             snapshot = sampled
             highPressure.observe(sampled.availability.memory && sampled.memory.pressure != .normal, at: sampled.timestamp)
             highCPU.observe(sampled.availability.cpu && sampled.cpuPercent >= SmartAlertTracker.highCPUThresholdPercent, at: sampled.timestamp)
             updateDiagnosticVerdict(now: sampled.timestamp)
 
-            if activeSurfaces.contains(.dashboard) && tick > 0 && tick.isMultiple(of: 10) {
+            if demand.hardwareVisible && tick > 0 && tick.isMultiple(of: 10) {
                 refreshHardware(force: false)
             }
 
@@ -1031,12 +1081,12 @@ final class AppModel: ObservableObject {
             }
 
             if isSSDSurfaceActive && Date().timeIntervalSince(lastSSDHealthRefresh) >= 60 {
-                refreshSSDHealth()
+                refreshSSDHealthIfStale(threshold: 60)
             }
             if tick == 0 || tick.isMultiple(of: 60) || (includeProcesses && activeSurfaces.contains(.popover)) {
                 ssd = StorageAndPowerSampler.sampleSSD()
             }
-            if UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled) {
+            if alerts {
                 let alertEvents = smartAlertTracker.evaluate(
                     snapshot: sampled,
                     ssd: ssd,
@@ -1057,9 +1107,7 @@ final class AppModel: ObservableObject {
             if livePoints.count > 3_600 {
                 livePoints.removeFirst(livePoints.count - 3_600)
             }
-            if activeSurfaces.contains(.dashboard) {
-                refreshDisplayedHistory()
-            }
+            refreshDisplayedHistory()
 
             if historyEnabled, let store {
                 do {
@@ -1071,7 +1119,7 @@ final class AppModel: ObservableObject {
                         try await store.addProcessSamples(toPersist, at: sampled.timestamp)
                     }
                 } catch {
-                    historyError = tr(error.localizedDescription)
+                    storageError = tr(error.localizedDescription)
                 }
             }
 
@@ -1125,10 +1173,10 @@ final class AppModel: ObservableObject {
                 try await store.purgeBatterySessions(endedBefore: Date().addingTimeInterval(-Double(days) * 86_400))
             }
             if hasVisibleHistorySurface {
-                await reloadHistory(includeChartHistory: activeSurfaces.contains(.dashboard))
+                updateHistory(refresh: requests.active)
             }
         } catch {
-            historyError = tr(error.localizedDescription)
+            storageError = tr(error.localizedDescription)
         }
     }
 
@@ -1143,7 +1191,7 @@ final class AppModel: ObservableObject {
                 usageLogger.info("Usage tracking initialized; restored battery session: \(active != nil)")
                 return
             } catch {
-                historyError = tr(error.localizedDescription)
+                storageError = tr(error.localizedDescription)
                 usageLogger.error("Usage restore failed: \(error.localizedDescription, privacy: .public)")
             }
         }
@@ -1158,10 +1206,10 @@ final class AppModel: ObservableObject {
             try await store.saveUsageBatch(batch)
             usageTracker.acknowledgePersistence(of: batch)
             if reload {
-                await reloadHistory(includeChartHistory: activeSurfaces.contains(.dashboard))
+                updateHistory(refresh: requests.active)
             }
         } catch {
-            historyError = tr(error.localizedDescription)
+            storageError = tr(error.localizedDescription)
             usageLogger.error("Usage persistence failed: \(error.localizedDescription, privacy: .public)")
         }
     }
