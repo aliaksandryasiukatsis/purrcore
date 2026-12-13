@@ -1,34 +1,30 @@
 import Darwin
-import Foundation
+import Dispatch
 
 /// One main-queue owner serializes replacement, cancellation and exit delivery.
-/// Use a run-loop descriptor so invalidating a watch closes its kqueue synchronously.
 @MainActor
 public final class ProcessExitWatcher {
     public enum Outcome: Sendable { case exited, unavailable }
 
-    private final class Callback {
-        let fire: @MainActor (CFFileDescriptor) -> Void
-        init(_ fire: @escaping @MainActor (CFFileDescriptor) -> Void) { self.fire = fire }
-    }
-
-    private var handle: CFFileDescriptor?
+    private var source: DispatchSourceRead?
     private let identity: (pid_t) -> ProcessIdentity?
-    var descriptor: Int32? { handle.map(CFFileDescriptorGetNativeDescriptor) }
+    private let didClose: ((Int32, Int32) -> Void)?
+    var descriptor: Int32? { source.map { Int32($0.handle) } }
 
     public convenience init() {
         self.init(identity: ProcessIdentity.current)
     }
 
-    init(identity: @escaping (pid_t) -> ProcessIdentity?) {
+    init(identity: @escaping (pid_t) -> ProcessIdentity?, didClose: ((Int32, Int32) -> Void)? = nil) {
         self.identity = identity
+        self.didClose = didClose
     }
 
-    deinit { if let handle { CFFileDescriptorInvalidate(handle) } }
+    deinit { source?.cancel() }
 
     public func cancel() {
-        if let handle { CFFileDescriptorInvalidate(handle) }
-        handle = nil
+        source?.cancel()
+        source = nil
     }
 
     @discardableResult
@@ -52,38 +48,33 @@ public final class ProcessExitWatcher {
             return false
         }
 
-        let callback = Callback { [weak self] reader in
-            guard let self, self.handle === reader else { return }
+        let reader = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
+        var outcome: Outcome?
+        reader.setEventHandler { [weak self, weak reader] in
+            guard let self, let reader, self.source === reader else { return }
             var event = kevent()
             var immediate = timespec()
-            let count = kevent(fd, nil, 0, &event, 1, &immediate)
-            if count == 0 || (count < 0 && errno == EINTR) {
-                CFFileDescriptorEnableCallBacks(reader, kCFFileDescriptorReadCallBack)
-                return
-            }
+            var count: Int32
+            repeat {
+                count = kevent(fd, nil, 0, &event, 1, &immediate)
+            } while count < 0 && errno == EINTR
+            guard count != 0 else { return }
             let exited = count == 1 && event.ident == UInt(pid) && event.filter == Int16(EVFILT_PROC)
                 && event.flags & UInt16(EV_ERROR) == 0 && event.fflags & NOTE_EXIT != 0
-            self.cancel()
-            completion(exited ? .exited : .unavailable)
+            outcome = exited ? .exited : .unavailable
+            reader.cancel()
         }
-        var context = CFFileDescriptorContext(version: 0, info: Unmanaged.passUnretained(callback).toOpaque(),
-            retain: { Unmanaged<Callback>.fromOpaque($0!).retain().toOpaque() },
-            release: { Unmanaged<Callback>.fromOpaque($0!).release() }, copyDescription: nil)
-        let reader = withExtendedLifetime(callback) {
-            CFFileDescriptorCreate(nil, fd, true, { reader, _, context in
-                guard let reader, let context else { return }
-                let callback = Unmanaged<Callback>.fromOpaque(context).takeUnretainedValue()
-                MainActor.assumeIsolated { callback.fire(reader) }
-            }, &context)
+        // Only this handler owns the armed fd. Dispatch has stopped monitoring it
+        // and the event handler has returned, even on replacement or deinit.
+        reader.setCancelHandler { [weak self, weak reader, didClose] in
+            let status = close(fd)
+            didClose?(fd, status)
+            guard let self, let reader, self.source === reader, let outcome else { return }
+            self.source = nil
+            completion(outcome)
         }
-        guard let reader else { close(fd); return false }
-        guard let source = CFFileDescriptorCreateRunLoopSource(nil, reader, 0) else {
-            CFFileDescriptorInvalidate(reader)
-            return false
-        }
-        handle = reader
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CFFileDescriptorEnableCallBacks(reader, kCFFileDescriptorReadCallBack)
+        source = reader
+        reader.activate()
         return true
     }
 }
