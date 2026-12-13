@@ -44,7 +44,8 @@ public enum ServiceAccessPlan: Sendable, Equatable, CustomStringConvertible, Cus
     }
 
     public static func tunnel(_ tunnel: ServiceTunnel) -> Self {
-        routePlan(tunnel.routes) ?? .providerHidden
+        if let plan = routePlan(tunnel.routes) { return plan }
+        return tunnel.routes.contains { $0.target != nil } ? .unavailable : .providerHidden
     }
 
     private static func routePlan(_ routes: [ServiceRoute]) -> Self? {
@@ -56,12 +57,15 @@ public enum ServiceAccessPlan: Sendable, Equatable, CustomStringConvertible, Cus
             }
         }
         var targets = [ServiceEndpoint]()
-        for route in routes {
-            guard let target = route.target, let endpoint = localTarget(target), !targets.contains(endpoint) else { continue }
+        for route in routes where !route.sharedLocalEndpoint {
+            guard let target = route.matchedLocalEndpoint ?? route.target,
+                  let endpoint = localTarget(target), !targets.contains(endpoint) else { continue }
             targets.append(endpoint)
             if targets.count == 6 { break }
         }
-        return targets.isEmpty ? nil : .targets(targets)
+        if !targets.isEmpty { return .targets(targets) }
+        // A TCP connect to a shared address cannot attribute a response to the selected process.
+        return routes.contains(where: \.sharedLocalEndpoint) ? .unavailable : nil
     }
 
     private static func numericEndpoint(_ endpoint: ServiceEndpoint) -> ServiceEndpoint? {
@@ -72,9 +76,8 @@ public enum ServiceAccessPlan: Sendable, Equatable, CustomStringConvertible, Cus
     }
 
     private static func localTarget(_ raw: ServiceEndpoint) -> ServiceEndpoint? {
-        // Resolve only the literal localhost alias, never private DNS names from configuration.
-        let input = raw.host.lowercased() == "localhost" ? ServiceEndpoint(host: "127.0.0.1", port: raw.port) : raw
-        guard let endpoint = numericEndpoint(input),
+        // Only a matched socket can disambiguate localhost; never resolve names here.
+        guard let endpoint = numericEndpoint(raw),
               ServiceAccessProbe.acceptsTCP(endpoint.host, localIPs: []) else { return nil }
         return endpoint
     }

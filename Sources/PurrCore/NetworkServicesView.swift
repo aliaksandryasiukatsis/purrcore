@@ -169,6 +169,7 @@ struct NetworkServicesView: View {
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(processName(row.process)).fontWeight(.medium)
+                                checkoutLabel(row.process)
                                 Text(explanation(row.process)).font(.caption).foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
@@ -193,6 +194,7 @@ struct NetworkServicesView: View {
                                 Spacer(minLength: 4)
                                 rowMetric(tunnel.process, snapshot.trafficState)
                             }
+                            checkoutLabel(tunnel.process)
                             Text(tunnelSummary(tunnel)).font(.caption).foregroundStyle(.secondary)
                         }
                     }
@@ -264,9 +266,20 @@ struct NetworkServicesView: View {
             .font(.callout).foregroundStyle(.secondary)
     }
 
+    @ViewBuilder private func checkoutLabel(_ process: ServiceProcess) -> some View {
+        if let suffix = process.cwdSuffix {
+            Text(verbatim: "…/" + suffix)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1).truncationMode(.head)
+                .accessibilityLabel(tr("Рабочая папка: %@", suffix))
+        }
+    }
+
     @ViewBuilder private func processHeading(_ process: ServiceProcess, agent: String? = nil) -> some View {
         Text(processName(process)).font(.headline).accessibilityAddTraits(.isHeader)
         detailLine("PID", process.pid.map(String.init) ?? "—")
+        if let suffix = process.cwdSuffix { detailLine(tr("Рабочая папка"), "…/" + suffix) }
         detailLine(tr("Владелец"), process.uid.map {
             $0 == 0 ? tr("Система (root)") : $0 == getuid() ? tr("Вы") : "UID \($0)"
         } ?? tr("Неизвестно"))
@@ -359,6 +372,11 @@ struct NetworkServicesView: View {
             Text(tr("Привязка и маршруты")).font(.subheadline.weight(.semibold))
             if let binding { detailLine(tr("Привязка"), binding) }
             detailLine(tr("Брандмауэр macOS"), snapshot.firewall.title)
+            if routes.contains(where: \.sharedLocalEndpoint) {
+                accessNote(tr("Один адрес и порт слушают несколько сокетов. Проверка не покажет, какой процесс ответил."))
+            } else if routes.contains(where: \.ambiguousLocalTarget) {
+                accessNote(tr("Для localhost найдено несколько сокетов. Какой из них использует туннель, неизвестно."))
+            }
             accessControls(plan, key: key, date: snapshot.date)
             ForEach(Array(routes.enumerated()), id: \.offset) { _, route in
                 if route.kind != .agent {
@@ -383,7 +401,7 @@ struct NetworkServicesView: View {
             detailLine(tr("Внешний доступ"), tr("Неизвестно · маршрутов не найдено"))
             accessNote(tr("Привязан к loopback; напрямую из сети недоступен, но может быть проброшен внешним туннелем."))
         case .providerHidden:
-            detailLine(tr("Внешний доступ"), tr("Публичный адрес скрыт у провайдера"))
+            detailLine(tr("Внешний доступ"), tr("Данные провайдера недоступны"))
             accessNote(tr("Проверьте статус и домены в панели провайдера."))
         case .unavailable:
             detailLine(tr("Внешний доступ"), tr("Не проверялось"))
@@ -433,7 +451,8 @@ struct NetworkServicesView: View {
         switch result {
         case let .http(status, ms):
             let response = tr("HTTPS отвечает (HTTP %@ · %@ мс)", String(status), String(ms))
-            if status == 401 || status == 403 { return response + " · " + tr("защищён авторизацией") }
+            if status == 401 { return response + " · " + tr("требуется авторизация; состояние внутренней службы неизвестно") }
+            if status == 403 { return response + " · " + tr("доступ запрещён; состояние внутренней службы неизвестно") }
             if (300..<400).contains(status) { return response + " · " + tr("редирект") }
             return response
         case let .connected(ms):
@@ -450,7 +469,8 @@ struct NetworkServicesView: View {
     }
 
     @ViewBuilder private func actions(_ process: ServiceProcess, endpoint: ServiceEndpoint?, routes: [ServiceRoute]) -> some View {
-        let urls = Set(routes.compactMap(\.browserURL)).sorted { $0.absoluteString < $1.absoluteString }
+        let urls = Set(routes.filter { !$0.ambiguousLocalTarget && !$0.sharedLocalEndpoint }
+            .compactMap(\.browserURL)).sorted { $0.absoluteString < $1.absoluteString }
         VStack(alignment: .leading, spacing: 7) {
             if let endpoint {
                 Button(tr("Скопировать адрес")) {
@@ -512,9 +532,9 @@ enum ServiceSelection: Hashable { case listener(String), tunnel(String) }
 private extension ServiceAccessPlan {
     var buttonTitle: String? {
         switch self {
-        case .local: tr("Проверить локальный отклик")
-        case .targets: tr("Проверить цели туннеля")
-        case .https, .port: tr("Проверить доступ")
+        case .local, .port: tr("Проверить локальный порт")
+        case .targets(let targets): targets.count == 1 ? tr("Проверить локальный порт") : tr("Проверить цели туннеля")
+        case .https: tr("Проверить HTTPS-корень")
         case .providerHidden, .unavailable: nil
         }
     }
@@ -542,12 +562,12 @@ private extension ServiceSort {
 }
 
 private func listenerSearchText(_ row: ServiceListener) -> String {
-    [processName(row.process), row.endpoint.address, explanation(row.process), row.binding.title(row.endpoint),
+    [processName(row.process), row.process.cwdSuffix ?? "", row.endpoint.address, explanation(row.process), row.binding.title(row.endpoint),
      routeBadges(row.routes), row.routes.map(routeChain).joined(separator: " ")].joined(separator: " ")
 }
 
 private func tunnelSearchText(_ row: ServiceTunnel) -> String {
-    [row.agentName, processName(row.process), tunnelSummary(row), row.routes.map(routeChain).joined(separator: " ")]
+    [row.agentName, processName(row.process), row.process.cwdSuffix ?? "", tunnelSummary(row), row.routes.map(routeChain).joined(separator: " ")]
         .joined(separator: " ")
 }
 
@@ -603,7 +623,7 @@ private func routeChain(_ route: ServiceRoute) -> String {
     case .sshDynamic: source = tr("SOCKS-прокси (-D)") + port
     case .agent: source = tr("Агент обнаружен · маршруты не читались")
     }
-    return source + (route.target.map { " → " + $0.address } ?? "")
+    return source + ((route.matchedLocalEndpoint ?? route.target).map { " → " + $0.address } ?? "")
 }
 
 private extension ServiceRouteKind {

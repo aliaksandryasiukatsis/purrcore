@@ -13,9 +13,12 @@ private enum CLIError: Error, LocalizedError {
 }
 
 private struct MarkerOptions {
+    enum ReportFormat { case json, text }
     var source = "external"
     var taskID = ""
     var label = ""
+    var reportOut: URL?
+    var format: ReportFormat?
 }
 
 private struct LiveMemory: Encodable {
@@ -26,6 +29,7 @@ private struct LiveMemory: Encodable {
     var compressedBytes: UInt64
     var cachedBytes: UInt64
     var swapUsedBytes: UInt64
+    var swapInBytesPerSecond, swapOutBytesPerSecond: Double?
     var pressure: String
 
     enum CodingKeys: String, CodingKey {
@@ -36,6 +40,8 @@ private struct LiveMemory: Encodable {
         case compressedBytes = "compressed_bytes"
         case cachedBytes = "cached_bytes"
         case swapUsedBytes = "swap_used_bytes"
+        case swapInBytesPerSecond = "swap_in_bytes_per_second"
+        case swapOutBytesPerSecond = "swap_out_bytes_per_second"
         case pressure
     }
 }
@@ -56,7 +62,8 @@ private struct LiveProcess: Encodable {
     var category: String
     var cpuPercent: Double
     var equivalentCores: Double
-    var residentBytes: UInt64
+    var residentRSSBytes: UInt64?
+    var physicalFootprintBytes: UInt64?
     var processCount: Int
 
     enum CodingKeys: String, CodingKey {
@@ -65,13 +72,15 @@ private struct LiveProcess: Encodable {
         case category
         case cpuPercent = "cpu_percent"
         case equivalentCores = "equivalent_cores"
-        case residentBytes = "resident_bytes"
+        case residentRSSBytes = "resident_rss_bytes"
+        case physicalFootprintBytes = "phys_footprint_bytes"
         case processCount = "process_count"
     }
 }
 
 private struct LiveReport: Encodable {
     var timestamp: Date
+    var availability: MetricAvailability
     var cpuPercent: Double
     var gpuPercent: Double?
     var coreCount: Int
@@ -86,7 +95,7 @@ private struct LiveReport: Encodable {
     var topProcesses: [LiveProcess]
 
     enum CodingKeys: String, CodingKey {
-        case timestamp
+        case timestamp, availability
         case cpuPercent = "cpu_percent"
         case gpuPercent = "gpu_percent"
         case coreCount = "core_count"
@@ -102,39 +111,28 @@ private struct LiveReport: Encodable {
     }
 }
 
-private struct ReportAvgMax: Encodable {
-    var avg: Double
-    var max: Double
-}
-
-private struct ReportNetworkBps: Encodable {
-    var downloadAvg: Double
-    var uploadAvg: Double
-
-    enum CodingKeys: String, CodingKey {
-        case downloadAvg = "download_avg"
-        case uploadAvg = "upload_avg"
-    }
-}
-
-private struct ReportDiskBps: Encodable {
-    var readAvg: Double
-    var writeAvg: Double
-
-    enum CodingKeys: String, CodingKey {
-        case readAvg = "read_avg"
-        case writeAvg = "write_avg"
-    }
-}
-
 private struct TaskLoadReport: Encodable {
-    var durationSeconds: Double
-    var samples: Int
-    var cpuPercent: ReportAvgMax
-    var memoryUsedBytes: ReportAvgMax
-    var swapUsedBytes: ReportAvgMax
-    var networkBps: ReportNetworkBps
-    var diskBps: ReportDiskBps
+    let durationSeconds: Double
+    let samples: Int
+    let cpuPercent, memoryUsedBytes, swapUsedBytes, networkBps, diskBps: [String: Double?]
+    let swapDeltaBytes: [String: UInt64?]?
+
+    init(duration: TimeInterval, summary: TaskLoadSummary, swapDeltaBytes: [String: UInt64?]?) {
+        // Optional dictionary values encode as explicit JSON null, not a fabricated zero.
+        func stats(_ metric: TaskLoadSummary.Metric) -> [String: Double?] {
+            ["avg": metric.avg, "max": metric.max]
+        }
+        durationSeconds = duration
+        samples = summary.samples
+        self.swapDeltaBytes = swapDeltaBytes
+        cpuPercent = stats(summary.cpuPercent)
+        memoryUsedBytes = stats(summary.memoryUsedBytes)
+        swapUsedBytes = stats(summary.swapUsedBytes)
+        networkBps = ["download_avg": summary.networkDownloadBps.avg, "download_max": summary.networkDownloadBps.max,
+                      "upload_avg": summary.networkUploadBps.avg, "upload_max": summary.networkUploadBps.max]
+        diskBps = ["read_avg": summary.diskReadBps.avg, "read_max": summary.diskReadBps.max,
+                   "write_avg": summary.diskWriteBps.avg, "write_max": summary.diskWriteBps.max]
+    }
 
     enum CodingKeys: String, CodingKey {
         case durationSeconds = "duration_seconds"
@@ -142,6 +140,7 @@ private struct TaskLoadReport: Encodable {
         case cpuPercent = "cpu_percent"
         case memoryUsedBytes = "memory_used_bytes"
         case swapUsedBytes = "swap_used_bytes"
+        case swapDeltaBytes = "swap_delta_bytes"
         case networkBps = "network_bps"
         case diskBps = "disk_bps"
     }
@@ -190,6 +189,24 @@ struct PurrCoreCLI {
             try printJSON(Self.liveReport(from: snapshot))
             return 0
 
+        case "services":
+            let flags = Array(arguments.dropFirst())
+            guard flags == ["--json"] || flags == ["--json", "--traffic"] || flags == ["--traffic", "--json"] else {
+                throw CLIError.usage("ожидалось: services --json [--traffic]")
+            }
+            guard let snapshot = await NetworkServicesCollector.collect(includeTraffic: flags.contains("--traffic")) else {
+                throw CancellationError()
+            }
+            try printInspection(servicesReport(snapshot))
+            return 0
+
+        case "hardware":
+            guard arguments.dropFirst().elementsEqual(["--json"]) else {
+                throw CLIError.usage("ожидалось: hardware --json")
+            }
+            try printInspection(hardwareReport(HardwareInspector(batteryCache: nil).sample()))
+            return 0
+
         case "ssd":
             let reader = SSDHealthReader()
             var internalSSD: SSDHealthSnapshot?
@@ -229,7 +246,15 @@ struct PurrCoreCLI {
             let now = Date()
             let since = now.addingTimeInterval(-rangeSeconds)
             let groups = try await store.loadTopProcessGroups(since: since, until: now, sortBy: sortBy, limit: limit)
-            try printJSON(groups)
+            // Historical ranking bytes may be footprint or RSS; only named measurements
+            // recorded separately since v0.9 can be exported as either of those.
+            try printInspection(groups.map { group -> [String: Any] in
+                ["groupKey": group.groupKey, "displayName": group.displayName, "explanation": group.explanation,
+                 "category": group.category.rawValue, "cpuPercent": group.cpuPercent, "processCount": group.processCount,
+                 "canTerminate": group.canTerminate, "memoryBytes": group.residentBytes,
+                 "resident_rss_bytes": group.residentRSSBytes as Any,
+                 "phys_footprint_bytes": group.physicalFootprintBytes as Any]
+            })
             return 0
 
         case "usage":
@@ -243,45 +268,66 @@ struct PurrCoreCLI {
             return 0
 
         case "task":
-            let store = try openStore()
             guard arguments.count >= 2, let kind = TaskEventKind(rawValue: arguments[1]) else {
                 throw CLIError.usage("ожидалось: task begin|end")
             }
             let options = try parseMarkerOptions(Array(arguments.dropFirst(2)))
-            try await store.addTaskMarker(marker(kind: kind, options: options))
-            print("\(kind.rawValue) \(options.taskID) \(options.label)")
+            let store = try openStore()
+            let event = marker(kind: kind, options: options)
             if kind == .end {
-                await printTaskReport(store: store, taskID: options.taskID)
+                let markers = try await store.loadTaskMarkers(since: event.timestamp.addingTimeInterval(-604_800),
+                                                              until: event.timestamp)
+                guard let begin = markers.last(where: { $0.taskID == event.taskID && $0.source == event.source }),
+                      begin.kind == .begin else {
+                    throw CLIError.usage("не найдено начало задачи")
+                }
+                try await store.addTaskMarker(event)
+                try await writeTaskReport(store: store, begin: begin, end: event, to: .standardOutput)
+            } else {
+                try await store.addTaskMarker(event)
+                print("\(kind.rawValue) \(options.taskID) \(options.label)")
             }
             return 0
 
         case "run":
-            let store = try openStore()
             guard let separator = arguments.firstIndex(of: "--") else {
                 throw CLIError.usage("для run нужен разделитель -- перед командой")
             }
-            let options = try parseMarkerOptions(Array(arguments[1..<separator]))
+            let options = try parseMarkerOptions(Array(arguments[1..<separator]), allowReportOut: true)
             let childArguments = Array(arguments[(separator + 1)...])
-            guard !childArguments.isEmpty else { throw CLIError.usage("после -- нет команды") }
+            guard let command = childArguments.first, !command.isEmpty else { throw CLIError.usage("после -- нет команды") }
 
-            try await store.addTaskMarker(marker(kind: .begin, options: options))
+            let store = try openStore()
+            let begin = marker(kind: .begin, options: options)
+            try await store.addTaskMarker(begin)
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = childArguments
             process.standardInput = FileHandle.standardInput
             process.standardOutput = FileHandle.standardOutput
             process.standardError = FileHandle.standardError
+            let before = SwapPageCounters.read()
             do {
                 try process.run()
                 process.waitUntilExit()
             } catch {
                 try? await store.addTaskMarker(marker(kind: .end, options: options))
-                await printTaskReport(store: store, taskID: options.taskID)
                 throw error
             }
-            try await store.addTaskMarker(marker(kind: .end, options: options))
-            await printTaskReport(store: store, taskID: options.taskID)
-            return process.terminationStatus
+            let after = SwapPageCounters.read()
+            let delta = before.flatMap { after?.delta(since: $0) }
+            let end = marker(kind: .end, options: options)
+            let status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
+            do {
+                try await store.addTaskMarker(end)
+                let format = options.format ?? (isatty(STDERR_FILENO) == 1 ? .text : .json)
+                try await writeTaskReport(store: store, begin: begin, end: end, to: .standardError, file: options.reportOut,
+                                          format: format, swapDelta: ["in": delta?.inBytes, "out": delta?.outBytes])
+            } catch {
+                FileHandle.standardError.write(Data("purrcorectl: \(error.localizedDescription)\n".utf8))
+                return status == 0 ? 2 : status
+            }
+            return status
 
         case "purge":
             let store = try openStore()
@@ -366,10 +412,16 @@ struct PurrCoreCLI {
         return (sortBy, range, limit)
     }
 
-    private static func parseMarkerOptions(_ arguments: [String]) throws -> MarkerOptions {
+    private static func parseMarkerOptions(_ arguments: [String], allowReportOut: Bool = false) throws -> MarkerOptions {
         var options = MarkerOptions()
         var index = 0
         while index < arguments.count {
+            if allowReportOut, ["--json", "--text"].contains(arguments[index]) {
+                guard options.format == nil else { throw CLIError.usage("укажите только один формат отчёта") }
+                options.format = arguments[index] == "--json" ? .json : .text
+                index += 1
+                continue
+            }
             guard index + 1 < arguments.count else {
                 throw CLIError.usage("для \(arguments[index]) не указано значение")
             }
@@ -377,6 +429,12 @@ struct PurrCoreCLI {
             case "--source": options.source = arguments[index + 1]
             case "--task-id", "--id": options.taskID = arguments[index + 1]
             case "--label": options.label = arguments[index + 1]
+            case "--report-out" where allowReportOut:
+                let path = arguments[index + 1]
+                guard options.reportOut == nil, !path.isEmpty, !path.hasPrefix("--") else {
+                    throw CLIError.usage("ожидался один путь для --report-out")
+                }
+                options.reportOut = try validatedReportURL(URL(fileURLWithPath: path))
             default: throw CLIError.usage("неизвестный параметр: \(arguments[index])")
             }
             index += 2
@@ -385,6 +443,16 @@ struct PurrCoreCLI {
         if options.taskID.isEmpty { options.taskID = UUID().uuidString }
         if options.label.isEmpty { options.label = options.taskID }
         return options
+    }
+
+    private static func validatedReportURL(_ destination: URL) throws -> URL {
+        let parent = destination.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let file = parent.appendingPathComponent(destination.lastPathComponent)
+        let database = try RuntimePaths.historyDatabaseURL().resolvingSymlinksInPath().standardizedFileURL
+        guard !["", "-wal", "-shm", "-journal"].contains(where: {
+            file.path.caseInsensitiveCompare(database.path + $0) == .orderedSame
+        }) else { throw CLIError.usage("--report-out не может заменить файлы истории PurrCore") }
+        return file
     }
 
     private static let jsonEncoder: JSONEncoder = {
@@ -402,6 +470,7 @@ struct PurrCoreCLI {
     private static func liveReport(from snapshot: SystemSnapshot) -> LiveReport {
         LiveReport(
             timestamp: snapshot.timestamp,
+            availability: snapshot.availability,
             cpuPercent: snapshot.cpuPercent,
             gpuPercent: snapshot.gpuPercent,
             coreCount: snapshot.coreCount,
@@ -417,6 +486,8 @@ struct PurrCoreCLI {
                 compressedBytes: snapshot.memory.compressedBytes,
                 cachedBytes: snapshot.memory.cachedBytes,
                 swapUsedBytes: snapshot.memory.swapUsedBytes,
+                swapInBytesPerSecond: snapshot.memory.hasSwapRate ? snapshot.memory.swapInBytesPerSecond : nil,
+                swapOutBytesPerSecond: snapshot.memory.hasSwapRate ? snapshot.memory.swapOutBytesPerSecond : nil,
                 pressure: snapshot.memory.pressure.rawValue
             ),
             networkBps: LiveNetworkBps(
@@ -438,56 +509,103 @@ struct PurrCoreCLI {
                         category: sample.category.rawValue,
                         cpuPercent: sample.cpuPercent,
                         equivalentCores: sample.equivalentCores(totalCores: snapshot.coreCount),
-                        residentBytes: sample.residentBytes,
+                        residentRSSBytes: sample.residentRSSBytes,
+                        physicalFootprintBytes: sample.physicalFootprintBytes,
                         processCount: sample.processCount
                     )
                 }
         )
     }
 
-    private static func printTaskReport(store: HistoryStore, taskID: String) async {
-        func avgMax(_ values: [Double]) -> ReportAvgMax {
-            guard let max = values.max() else { return ReportAvgMax(avg: 0, max: 0) }
-            return ReportAvgMax(avg: values.reduce(0, +) / Double(values.count), max: max)
+    private static func writeTaskReport(store: HistoryStore, begin: TaskMarker, end: TaskMarker,
+                                        to stream: FileHandle, file: URL? = nil, format: MarkerOptions.ReportFormat = .json,
+                                        swapDelta: [String: UInt64?]? = nil) async throws {
+        let summary = try await store.loadTaskSummary(since: begin.timestamp, until: end.timestamp)
+        let report = TaskLoadReport(duration: end.timestamp.timeIntervalSince(begin.timestamp), summary: summary,
+                                    swapDeltaBytes: swapDelta)
+        var data = try jsonEncoder.encode(report)
+        data.append(0x0A)
+        if format == .text {
+            func bytes(_ key: String) -> String {
+                guard let value = swapDelta?[key] ?? nil else { return "—" }
+                return "\(value) B"
+            }
+            let duration = String(format: "%.3f", report.durationSeconds)
+            var lines = ["Mac · \(duration) s · samples: \(report.samples) · Swap in: \(bytes("in")) · Swap out: \(bytes("out"))"]
+            if report.samples > 0 {
+                func pair(_ metric: TaskLoadSummary.Metric) -> String {
+                    guard let avg = metric.avg, let max = metric.max else { return "—" }
+                    return String(format: "%.1f / %.1f", avg, max)
+                }
+                lines += [
+                    "Avg / peak · CPU (%): \(pair(summary.cpuPercent)) · RAM (B): \(pair(summary.memoryUsedBytes)) · Swap (B): \(pair(summary.swapUsedBytes))",
+                    "Network (B/s) · down: \(pair(summary.networkDownloadBps)) · up: \(pair(summary.networkUploadBps))",
+                    "Disk (B/s) · read: \(pair(summary.diskReadBps)) · write: \(pair(summary.diskWriteBps))"
+                ]
+            }
+            try stream.write(contentsOf: Data((lines.joined(separator: "\n") + "\n").utf8))
+        } else {
+            try stream.write(contentsOf: data)
         }
-        func average(_ values: [Double]) -> Double {
-            values.isEmpty ? 0 : values.reduce(0, +) / Double(values.count)
+        // A child can change a report directory after argument parsing.
+        if let file { try data.write(to: validatedReportURL(file), options: .atomic) }
+    }
+
+    // The only directory hint allowed is the pre-redacted same-user checkout suffix.
+    private static func servicesReport(_ snapshot: NetworkServicesSnapshot) -> [String: Any] {
+        func details(_ process: ServiceProcess, _ routes: [ServiceRoute]) -> [String: Any] {
+            var row: [String: Any] = [
+                "pid": process.pid as Any, "memory_bytes": process.memoryBytes as Any,
+                "established_connections": process.establishedConnections as Any,
+                "routes": routes.map { ["kind": $0.kind.rawValue, "ambiguous": $0.ambiguousLocalTarget] as [String: Any] }
+            ]
+            if let suffix = process.cwdSuffix { row["cwd_suffix"] = suffix }
+            if snapshot.trafficState == .available, let traffic = process.traffic {
+                row["traffic"] = ["bytes_in": traffic.bytesIn, "bytes_out": traffic.bytesOut]
+            }
+            return row
         }
+        let listeners = snapshot.listeners.map { listener in
+            var row = details(listener.process, listener.routes)
+            row["port"] = listener.endpoint.port
+            row["kind"] = listener.kind.rawValue
+            row["family"] = listener.family.rawValue
+            let binding: String = switch listener.binding {
+            case .loopback: "loopback"
+            case .all: "all"
+            case .interface: "interface"
+            case .tailscale: "tailscale"
+            case .address: "address"
+            }
+            row["binding"] = binding
+            return row
+        }
+        return [
+            "tcp_state": String(describing: snapshot.tcpState), "traffic_state": String(describing: snapshot.trafficState),
+            "passive_state": String(describing: snapshot.passiveState), "firewall": String(describing: snapshot.firewall),
+            "serve_state": String(describing: snapshot.serveState), "funnel_state": String(describing: snapshot.funnelState),
+            "listeners": listeners, "tunnels": snapshot.tunnels.map { details($0.process, $0.routes) }
+        ]
+    }
 
-        guard
-            let begin = try? await store.loadTaskMarkers(
-                since: Date(timeIntervalSinceNow: -604_800),
-                until: .now
-            )
-            .filter({ $0.taskID == taskID && $0.kind == .begin })
-            .last
-        else { return }
+    private static func hardwareReport(_ snapshot: HardwareSnapshot) -> [String: Any] {
+        [
+            "form_factor": snapshot.macFormFactor.rawValue,
+            "displays": snapshot.displays.map { display -> [String: Any] in
+                ["built_in": display.isBuiltIn, "physical_width": display.physicalWidth as Any, "physical_height": display.physicalHeight as Any,
+                 "active_hz": display.activeHz as Any, "macos_max_offered_hz": display.macOSMaxOfferedHz as Any,
+                 "edid_max_hz": display.edidMaxHz as Any, "port_matched": display.matchedPortID != nil]
+            },
+            "ports": snapshot.ports.map { ["kind": $0.portKind.rawValue, "connected": $0.isConnected] as [String: Any] },
+            "peripherals": snapshot.peripherals.map {
+                ["connected": $0.isConnected, "battery_percent": $0.batteryPercent as Any] as [String: Any]
+            }
+        ]
+    }
 
-        let end = Date()
-        guard
-            let points = try? await store.loadSystemHistory(
-                since: begin.timestamp,
-                until: end,
-                maxPoints: 4096
-            )
-        else { return }
-
-        let report = TaskLoadReport(
-            durationSeconds: end.timeIntervalSince(begin.timestamp),
-            samples: points.count,
-            cpuPercent: avgMax(points.map(\.cpuPercent)),
-            memoryUsedBytes: avgMax(points.map { Double($0.memoryUsedBytes) }),
-            swapUsedBytes: avgMax(points.map { Double($0.swapUsedBytes) }),
-            networkBps: ReportNetworkBps(
-                downloadAvg: average(points.map(\.networkDownloadBytesPerSecond)),
-                uploadAvg: average(points.map(\.networkUploadBytesPerSecond))
-            ),
-            diskBps: ReportDiskBps(
-                readAvg: average(points.map(\.diskReadBytesPerSecond)),
-                writeAvg: average(points.map(\.diskWriteBytesPerSecond))
-            )
-        )
-        try? printJSON(report)
+    private static func printInspection(_ object: Any) throws {
+        let data = try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+        print(String(decoding: data, as: UTF8.self))
     }
 
     private static func marker(kind: TaskEventKind, options: MarkerOptions) -> TaskMarker {
@@ -509,9 +627,11 @@ struct PurrCoreCLI {
           purrcorectl top [--by cpu|memory] [--range 1h|24h|7d] [--limit N]
           purrcorectl usage
           purrcorectl ssd
+          purrcorectl services --json [--traffic]
+          purrcorectl hardware --json
           purrcorectl task begin --source mempalace --task-id ID --label "Название"
           purrcorectl task end   --source mempalace --task-id ID --label "Название"
-          purrcorectl run --source mempalace --task-id ID --label "Название" -- команда аргументы
+          purrcorectl run [--text | --json] [--report-out PATH] --source mempalace --task-id ID --label "Название" -- команда аргументы
           purrcorectl status
           purrcorectl purge
         """

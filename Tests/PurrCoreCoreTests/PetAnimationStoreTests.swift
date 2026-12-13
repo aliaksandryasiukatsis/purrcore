@@ -43,12 +43,40 @@ final class PetAnimationStoreTests: XCTestCase {
     func testLargeStripIsBoundedAndPersistsWithoutMetadata() throws {
         let frames = try store.importAnimation(from: fixture(width: 6_144, height: 384))
         XCTAssertEqual(frames.map(\.width), Array(repeating: 384, count: 8))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Pet/metadata.json"))
         let reopened = PetAnimationStore(applicationSupportDirectory: root)
         XCTAssertEqual(try XCTUnwrap(reopened.load()).count, 8)
         let url = root.appendingPathComponent("Pet/animation.png")
         let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
         let properties = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any])
         XCTAssertNil(properties[kCGImagePropertyTIFFDictionary as String])
+    }
+
+    func testSmallProcessedEightFrameStripSurvivesRestartButIsNotALegacyImport() throws {
+        let url = try fixture(width: 128, height: 12)
+        let options = PetImportOptions(gridPreset: .custom, customColumns: 8, customRows: 1,
+                                       backgroundMode: .none, skipEmptyTrailingFrames: false)
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let processed = try PetSpriteProcessor.process(sourceFrames: [image], isAnimated: false, options: options)
+        XCTAssertEqual(processed.frames.count, 8)
+        XCTAssertLessThan(processed.stripImage.height, 16)
+        _ = try store.saveProcessedAnimation(processed)
+        let reopened = PetAnimationStore(applicationSupportDirectory: root)
+        let restored = try XCTUnwrap(reopened.load())
+        XCTAssertEqual(restored.count, 8)
+        XCTAssertEqual(try restored.map(exactCenterPixel), try processed.frames.map(exactCenterPixel))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Pet/metadata.json"))
+        XCTAssertThrowsError(try reopened.load())
+    }
+
+    func testOnlyMissingMetadataEnablesLegacyEightFrameValidation() throws {
+        _ = try store.importAnimation(from: fixture(width: 512, height: 64))
+        let meta = root.appendingPathComponent("Pet/metadata.json")
+        try Data(#"{"frameCount":0}"#.utf8).write(to: meta)
+        XCTAssertThrowsError(try store.load())
+        try FileManager.default.removeItem(at: meta)
+        XCTAssertEqual(try store.load()?.count, 8)
     }
 
     func testInvalidReplacementKeepsPreviousAnimation() throws {
@@ -263,6 +291,58 @@ final class PetAnimationStoreTests: XCTestCase {
         let options = PetImportOptions(gridPreset: .grid3x3, skipEmptyTrailingFrames: true)
         let processed = try store.importProcessedAnimation(from: url, options: options)
         XCTAssertEqual(processed.frames.count, 8)
+    }
+
+    func testCustomGridRoundTripsEighteenFramesAndMaximumSeventyTwoInOrder() throws {
+        for (columns, rows) in [(6, 3), (12, 6)] {
+            let width = 64 * columns, height = 64 * rows, count = rows * columns
+            // The maximum grid is downscaled to a 42-pixel-wide cell, with height below 16.
+            let bodyHeight = count == 72 ? 12 : 48
+            let context = try XCTUnwrap(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            for index in 0..<count {
+                context.setFillColor(CGColor(red: Double(index) / Double(count), green: 0.6, blue: 0.9, alpha: 1))
+                context.fill(CGRect(x: (index % columns) * 64 + 8, y: height - (index / columns + 1) * 64 + (64 - bodyHeight) / 2,
+                                    width: 48, height: bodyHeight))
+            }
+            let options = PetImportOptions(gridPreset: .custom, customColumns: columns, customRows: rows,
+                                           backgroundMode: .none, skipEmptyTrailingFrames: false)
+            let result = try PetSpriteProcessor.process(sourceFrames: [XCTUnwrap(context.makeImage())],
+                                                        isAnimated: false, options: options)
+            if count == 72 { XCTAssertLessThan(result.stripImage.height, 16) }
+            XCTAssertEqual(try store.saveProcessedAnimation(result).count, count)
+            let restored = try XCTUnwrap(PetAnimationStore(applicationSupportDirectory: root).load())
+            XCTAssertEqual(restored.count, count)
+            for (before, after) in zip(result.frames, restored) {
+                XCTAssertEqual(Double(try exactCenterPixel(after)[0]), Double(try exactCenterPixel(before)[0]), accuracy: 1)
+            }
+        }
+    }
+
+    func testAnimatedImportStillDownsamplesLongGIFToSixteenFrames() throws {
+        let url = root.appendingPathComponent("long.gif")
+        let gif = try XCTUnwrap(CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, 18, nil))
+        let context = try XCTUnwrap(CGContext(data: nil, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        for index in 0..<18 {
+            context.setFillColor(CGColor(red: Double(index) / 17, green: 0.3, blue: 0.8, alpha: 1))
+            context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+            CGImageDestinationAddImage(gif, try XCTUnwrap(context.makeImage()), nil)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(gif))
+        let loaded = try PetSpriteProcessor.loadSourceImage(from: url)
+        XCTAssertTrue(loaded.isAnimated)
+        XCTAssertEqual(loaded.frames.count, 16)
+    }
+
+    func testCancelledProcessingAbortsBeforeDecodeAndBeforeFrameValidation() async throws {
+        try await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            XCTAssertThrowsError(try PetSpriteProcessor.loadSourceImage(from: Data())) { XCTAssertTrue($0 is CancellationError) }
+            XCTAssertThrowsError(try PetSpriteProcessor.process(sourceFrames: [], isAnimated: false)) {
+                XCTAssertTrue($0 is CancellationError)
+            }
+        }.value
     }
 
     func testChromaticGreenBackgroundRemovesInteriorLegPocketWhileProtectingWhiteChestFur() throws {

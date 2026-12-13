@@ -3,7 +3,7 @@ import Foundation
 import IOKit
 
 public actor SystemSampler {
-    private struct CPUTicks {
+    struct CPUTicks: Sendable {
         let user: UInt64
         let system: UInt64
         let idle: UInt64
@@ -27,7 +27,7 @@ public actor SystemSampler {
     private struct ProcessAccumulator {
         var descriptor: ProcessDescriptor
         var cpuPercent: Double
-        var residentBytes: UInt64
+        var memory: ProcessMemory
         var processCount: Int
         var representativePID: Int32?
         var representativeStartSeconds: UInt64?
@@ -50,7 +50,9 @@ public actor SystemSampler {
     private var previousCPUTicks: CPUTicks?
     private var previousPerCoreTicks: [CPUTicks] = []
     private var networkRates = CounterRateCalculator()
+    private var usingLegacyNetworkCounters = false
     private var diskRates = CounterRateCalculator()
+    private var swapActivity = SwapActivityTracker()
     private var previousProcesses: [ProcessKey: PreviousProcessValue] = [:]
     private var descriptorByProcessKey: [ProcessKey: ProcessDescriptor] = [:]
     private var pathByProcessKey: [ProcessKey: String] = [:]
@@ -63,12 +65,7 @@ public actor SystemSampler {
         let host = mach_host_self()
         hostPort = host
 
-        var rawPageSize: vm_size_t = 0
-        if host_page_size(host, &rawPageSize) == KERN_SUCCESS, rawPageSize > 0 {
-            pageSize = UInt64(rawPageSize)
-        } else {
-            pageSize = 16_384
-        }
+        pageSize = UInt64(vm_page_size)
 
         var timebase = mach_timebase_info_data_t()
         if mach_timebase_info(&timebase) == KERN_SUCCESS, timebase.denom > 0, timebase.numer > 0 {
@@ -333,29 +330,17 @@ public actor SystemSampler {
         return String(cString: buffer)
     }
 
-    private var lastCPUValid = true
-    private var lastMemoryValid = true
-    private var lastNetworkValid = true
-    private var lastDiskValid = true
-
     public func sample(includeProcesses: Bool) -> SystemSnapshot {
         let date = Date()
         let timestamp = date.timeIntervalSince1970
-        let (cpu, perCore) = sampleCPUWithCores()
+        let ticks = sampleHostCPUPerCore()
+        let cpu = cpuUsage(perCore: ticks, legacy: ticks == nil ? sampleHostCPULegacy() : nil)
+        let perCore = cpu?.perCore ?? []
         let gpu = sampleGPUPercent()
         let memory = sampleMemory()
-        let networkTotals = sampleNetworkTotals()
-        let diskTotals = sampleDiskTotals()
-        let network = networkRates.update(
-            downloadTotal: networkTotals.read,
-            uploadTotal: networkTotals.write,
-            timestamp: timestamp
-        )
-        let disk = diskRates.update(
-            downloadTotal: diskTotals.read,
-            uploadTotal: diskTotals.write,
-            timestamp: timestamp
-        )
+        let totals64 = sampleNetworkTotals64()
+        let network = networkUsage(totals: totals64 ?? sampleNetworkTotalsLegacy(), legacy: totals64 == nil, timestamp: timestamp)
+        let disk = diskRates.update(totals: sampleDiskTotals(), timestamp: timestamp)
 
         if includeProcesses {
             lastProcessGroups = sampleProcesses(timestamp: timestamp)
@@ -364,33 +349,32 @@ public actor SystemSampler {
         let matchedClusters = coreClusters.count == perCore.count ? coreClusters : []
         return SystemSnapshot(
             timestamp: date,
-            cpuPercent: cpu,
+            cpuPercent: cpu?.total ?? 0,
             coreCount: max(perCore.count, coreCount),
             perCoreCPU: perCore,
             coreClusters: matchedClusters,
             gpuPercent: gpu,
-            memory: memory,
-            network: network,
-            disk: disk,
+            memory: memory.snapshot,
+            network: network ?? .zero,
+            disk: disk ?? .zero,
             thermalState: thermalState(),
             processes: lastProcessGroups,
             availability: MetricAvailability(
-                cpu: lastCPUValid,
-                memory: lastMemoryValid,
-                network: lastNetworkValid,
-                disk: lastDiskValid
+                cpu: cpu != nil,
+                memory: memory.valid,
+                network: network != nil,
+                disk: disk != nil,
+                swap: memory.swapValid
             )
         )
     }
 
-    private func sampleCPUWithCores() -> (total: Double, perCore: [Double]) {
+    private func sampleHostCPUPerCore() -> [CPUTicks]? {
         var numCPUs: natural_t = 0
         var cpuInfo: processor_info_array_t?
         var numCPUInfo: mach_msg_type_number_t = 0
         let kr = host_processor_info(hostPort, PROCESSOR_CPU_LOAD_INFO, &numCPUs, &cpuInfo, &numCPUInfo)
-        guard kr == KERN_SUCCESS, let cpuInfo, numCPUs > 0 else {
-            return (sampleHostCPULegacy(), [])
-        }
+        guard kr == KERN_SUCCESS, let cpuInfo else { return nil }
         defer {
             let size = vm_size_t(Int(numCPUInfo) * MemoryLayout<integer_t>.stride)
             vm_deallocate(mach_task_self_, vm_address_t(bitPattern: cpuInfo), size)
@@ -398,9 +382,7 @@ public actor SystemSampler {
 
         let count = Int(numCPUs)
         let stateCount = Int(CPU_STATE_MAX)
-        guard Int(numCPUInfo) >= count * stateCount else {
-            return (sampleHostCPULegacy(), [])
-        }
+        guard count > 0, Int(numCPUInfo) >= count * stateCount else { return nil }
 
         var currentCores: [CPUTicks] = []
         currentCores.reserveCapacity(count)
@@ -416,10 +398,25 @@ public actor SystemSampler {
             )
         }
 
-        defer { previousPerCoreTicks = currentCores }
-        guard previousPerCoreTicks.count == count else {
-            return (0, Array(repeating: 0, count: count))
+        return currentCores
+    }
+
+    func cpuUsage(perCore: [CPUTicks]?, legacy: CPUTicks?) -> (total: Double, perCore: [Double])? {
+        // Even a failed read replaces both baselines. Never span a failure or a change of source.
+        defer {
+            previousPerCoreTicks = perCore ?? []
+            previousCPUTicks = legacy
         }
+        guard let currentCores = perCore else {
+            guard let legacy else { return nil }
+            guard let previousCPUTicks, legacy.total > previousCPUTicks.total,
+                  legacy.busy >= previousCPUTicks.busy, legacy.idle >= previousCPUTicks.idle else { return nil }
+            let total = legacy.total - previousCPUTicks.total
+            let busy = legacy.busy - previousCPUTicks.busy
+            return (min(Double(busy) / Double(total) * 100, 100), [])
+        }
+        let count = currentCores.count
+        guard previousPerCoreTicks.count == count else { return nil }
 
         var perCorePercentages: [Double] = []
         perCorePercentages.reserveCapacity(count)
@@ -429,10 +426,12 @@ public actor SystemSampler {
         for index in 0..<count {
             let current = currentCores[index]
             let previous = previousPerCoreTicks[index]
-            let userDelta = current.user >= previous.user ? current.user - previous.user : 0
-            let systemDelta = current.system >= previous.system ? current.system - previous.system : 0
-            let idleDelta = current.idle >= previous.idle ? current.idle - previous.idle : 0
-            let niceDelta = current.nice >= previous.nice ? current.nice - previous.nice : 0
+            guard current.user >= previous.user, current.system >= previous.system,
+                  current.idle >= previous.idle, current.nice >= previous.nice else { return nil }
+            let userDelta = current.user - previous.user
+            let systemDelta = current.system - previous.system
+            let idleDelta = current.idle - previous.idle
+            let niceDelta = current.nice - previous.nice
             let busyDelta = userDelta &+ systemDelta &+ niceDelta
             let totalDelta = busyDelta &+ idleDelta
             sumBusy &+= busyDelta
@@ -444,11 +443,11 @@ public actor SystemSampler {
             }
         }
 
-        let totalPercent = sumTotal > 0 ? min(max(Double(sumBusy) / Double(sumTotal) * 100.0, 0), 100) : 0
-        return (totalPercent, perCorePercentages)
+        guard sumTotal > 0 else { return nil }
+        return (Double(sumBusy) / Double(sumTotal) * 100, perCorePercentages)
     }
 
-    private func sampleHostCPULegacy() -> Double {
+    private func sampleHostCPULegacy() -> CPUTicks? {
         var info = host_cpu_load_info_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) { pointer in
@@ -456,25 +455,16 @@ public actor SystemSampler {
                 host_statistics(hostPort, HOST_CPU_LOAD_INFO, rebound, &count)
             }
         }
-        guard result == KERN_SUCCESS else { lastCPUValid = false; return 0 }
-        lastCPUValid = true
-
-        let current = CPUTicks(
+        guard result == KERN_SUCCESS else { return nil }
+        return CPUTicks(
             user: UInt64(info.cpu_ticks.0),
             system: UInt64(info.cpu_ticks.1),
             idle: UInt64(info.cpu_ticks.2),
             nice: UInt64(info.cpu_ticks.3)
         )
-        defer { previousCPUTicks = current }
-        guard let previousCPUTicks, current.total >= previousCPUTicks.total else { return 0 }
-
-        let totalDelta = current.total - previousCPUTicks.total
-        let busyDelta = current.busy >= previousCPUTicks.busy ? current.busy - previousCPUTicks.busy : 0
-        guard totalDelta > 0 else { return 0 }
-        return min(max(Double(busyDelta) / Double(totalDelta) * 100, 0), 100)
     }
 
-    private func sampleMemory() -> MemorySnapshot {
+    static func vmStatistics(hostPort: mach_port_t) -> vm_statistics64_data_t? {
         var statistics = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &statistics) { pointer in
@@ -483,24 +473,35 @@ public actor SystemSampler {
             }
         }
 
+        // Older kernels can return a shorter revision of vm_statistics64.
+        guard result == KERN_SUCCESS, let offset = MemoryLayout<vm_statistics64_data_t>.offset(of: \.internal_page_count),
+              Int(count) * MemoryLayout<integer_t>.size >= offset + MemoryLayout.size(ofValue: statistics.internal_page_count)
+        else { return nil }
+        return statistics
+    }
+
+    private func sampleMemory() -> (snapshot: MemorySnapshot, valid: Bool, swapValid: Bool) {
+        let statistics = Self.vmStatistics(hostPort: hostPort)
+        let timestamp = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000
         let total = ProcessInfo.processInfo.physicalMemory
         let swapUsed = sampleSwapUsed()
         let kernelPressure = sampleKernelMemoryPressure()
-        lastMemoryValid = result == KERN_SUCCESS
-        guard result == KERN_SUCCESS else {
-            return MemorySnapshot(
+        guard let statistics else {
+            var memory = MemorySnapshot(
                 totalBytes: total,
                 usedBytes: 0,
                 appBytes: 0,
                 wiredBytes: 0,
                 compressedBytes: 0,
                 cachedBytes: 0,
-                swapUsedBytes: swapUsed,
+                swapUsedBytes: swapUsed ?? 0,
                 pressure: kernelPressure.map { $0 >= 4 ? .critical : ($0 >= 2 ? .warning : .normal) } ?? .normal
             )
+            swapActivity.update(&memory, counters: nil, timestamp: timestamp, pageSize: pageSize)
+            return (memory, false, swapUsed != nil)
         }
 
-        return Self.memoryBreakdown(
+        var memory = Self.memoryBreakdown(
             totalBytes: total,
             pageSize: pageSize,
             internalPages: UInt64(statistics.internal_page_count),
@@ -511,8 +512,11 @@ public actor SystemSampler {
             freePages: UInt64(statistics.free_count),
             inactivePages: UInt64(statistics.inactive_count),
             kernelPressureLevel: kernelPressure,
-            swapUsedBytes: swapUsed
+            swapUsedBytes: swapUsed ?? 0
         )
+        let counters = SwapPageCounters(swapins: statistics.swapins, swapouts: statistics.swapouts)
+        swapActivity.update(&memory, counters: counters, timestamp: timestamp, pageSize: pageSize)
+        return (memory, true, swapUsed != nil)
     }
 
     private func sampleKernelMemoryPressure() -> Int32? {
@@ -522,21 +526,20 @@ public actor SystemSampler {
         return level
     }
 
-    private func sampleSwapUsed() -> UInt64 {
+    private func sampleSwapUsed() -> UInt64? {
         var usage = xsw_usage()
         var size = MemoryLayout<xsw_usage>.size
-        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else { return 0 }
+        guard sysctlbyname("vm.swapusage", &usage, &size, nil, 0) == 0 else { return nil }
         return usage.xsu_used
     }
 
-    private func sampleNetworkTotals() -> (read: UInt64, write: UInt64) {
-        if let totals64 = sampleNetworkTotals64() {
-            lastNetworkValid = true
-            return totals64
+    func networkUsage(totals: (read: UInt64, write: UInt64)?, legacy: Bool, timestamp: TimeInterval) -> ThroughputSnapshot? {
+        // getifaddrs reports 32-bit counters, unlike NET_RT_IFLIST2. Do not subtract one from the other.
+        if legacy != usingLegacyNetworkCounters {
+            networkRates = CounterRateCalculator()
+            usingLegacyNetworkCounters = legacy
         }
-        let legacy = sampleNetworkTotalsLegacy()
-        lastNetworkValid = legacy.read > 0 || legacy.write > 0
-        return legacy
+        return networkRates.update(totals: totals, timestamp: timestamp)
     }
 
     private func sampleNetworkTotals64() -> (read: UInt64, write: UInt64)? {
@@ -552,33 +555,37 @@ public actor SystemSampler {
 
         var read: UInt64 = 0
         var write: UInt64 = 0
-        buffer.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
+        return buffer.withUnsafeBytes { raw -> (UInt64, UInt64)? in
+            guard let base = raw.baseAddress, length <= raw.count else { return nil }
+            var foundInterface = false
             var offset = 0
             while offset + MemoryLayout<if_msghdr>.size <= length {
                 let header = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr.self).pointee
                 let messageLength = Int(header.ifm_msglen)
-                guard messageLength > 0, offset + messageLength <= length else { break }
-                if Int32(header.ifm_type) == RTM_IFINFO2, offset + MemoryLayout<if_msghdr2>.size <= length {
+                guard messageLength > 0, offset + messageLength <= length else { return nil }
+                if Int32(header.ifm_type) == RTM_IFINFO2 {
+                    guard messageLength >= MemoryLayout<if_msghdr2>.size else { return nil }
                     let header2 = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr2.self).pointee
                     if (header2.ifm_flags & IFF_LOOPBACK) == 0 {
+                        foundInterface = true
                         read &+= header2.ifm_data.ifi_ibytes
                         write &+= header2.ifm_data.ifi_obytes
                     }
                 }
                 offset += messageLength
             }
+            return foundInterface ? (read, write) : nil
         }
-        return (read, write)
     }
 
-    private func sampleNetworkTotalsLegacy() -> (read: UInt64, write: UInt64) {
+    private func sampleNetworkTotalsLegacy() -> (read: UInt64, write: UInt64)? {
         var firstAddress: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&firstAddress) == 0, let firstAddress else { return (0, 0) }
+        guard getifaddrs(&firstAddress) == 0, let firstAddress else { return nil }
         defer { freeifaddrs(firstAddress) }
 
         var read: UInt64 = 0
         var write: UInt64 = 0
+        var foundInterface = false
         var cursor: UnsafeMutablePointer<ifaddrs>? = firstAddress
         while let current = cursor {
             let interface = current.pointee
@@ -589,40 +596,42 @@ public actor SystemSampler {
                 let dataPointer = interface.ifa_data
             {
                 let data = dataPointer.assumingMemoryBound(to: if_data.self).pointee
+                foundInterface = true
                 read &+= UInt64(data.ifi_ibytes)
                 write &+= UInt64(data.ifi_obytes)
             }
             cursor = interface.ifa_next
         }
-        return (read, write)
+        return foundInterface ? (read, write) : nil
     }
 
-    private func sampleDiskTotals() -> (read: UInt64, write: UInt64) {
-        guard let matching = IOServiceMatching("IOBlockStorageDriver") else { lastDiskValid = false; return (0, 0) }
+    private func sampleDiskTotals() -> (read: UInt64, write: UInt64)? {
+        guard let matching = IOServiceMatching("IOBlockStorageDriver") else { return nil }
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else {
-            lastDiskValid = false
-            return (0, 0)
+            return nil
         }
         defer { IOObjectRelease(iterator) }
 
         var read: UInt64 = 0
         var write: UInt64 = 0
-        var service = IOIteratorNext(iterator)
-        while service != 0 {
-            if let property = IORegistryEntryCreateCFProperty(
+        var foundDriver = false
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            let property = IORegistryEntryCreateCFProperty(
                 service,
                 "Statistics" as CFString,
                 kCFAllocatorDefault,
                 0
-            )?.takeRetainedValue() as? [String: Any] {
-                read &+= (property["Bytes (Read)"] as? NSNumber)?.uint64Value ?? 0
-                write &+= (property["Bytes (Write)"] as? NSNumber)?.uint64Value ?? 0
-            }
-            IOObjectRelease(service)
-            service = IOIteratorNext(iterator)
+            )?.takeRetainedValue() as? [String: Any]
+            // A partial total would produce a lifetime spike when the missing device returns.
+            guard let bytesRead = property?["Bytes (Read)"] as? NSNumber,
+                  let bytesWritten = property?["Bytes (Write)"] as? NSNumber else { return nil }
+            read &+= bytesRead.uint64Value
+            write &+= bytesWritten.uint64Value
+            foundDriver = true
         }
-        return (read, write)
+        return foundDriver && IOIteratorIsValid(iterator) != 0 ? (read, write) : nil
     }
 
     private func sampleGPUPercent() -> Double? {
@@ -650,6 +659,19 @@ public actor SystemSampler {
             service = IOIteratorNext(iterator)
         }
         return maxUtilization
+    }
+
+    struct ProcessMemory {
+        var rss: UInt64
+        var footprint: UInt64?
+        var rankingBytes: UInt64 { footprint ?? rss }
+
+        mutating func add(_ other: Self) {
+            rss += other.rss
+            // A partial footprint would undercount. Never sum unlike measurements.
+            if let lhs = footprint, let rhs = other.footprint { footprint = lhs + rhs }
+            else { footprint = nil }
+        }
     }
 
     private func sampleProcesses(timestamp: TimeInterval) -> [ProcessGroupSample] {
@@ -680,7 +702,7 @@ public actor SystemSampler {
             guard bsdBytes == MemoryLayout<proc_bsdinfo>.size else { continue }
 
             let totalMachTicks: UInt64
-            let memoryFootprintBytes: UInt64
+            let memory: ProcessMemory
 
             var rusage = rusage_info_v4()
             let rusageResult = withUnsafeMutablePointer(to: &rusage) { pointer in
@@ -690,7 +712,7 @@ public actor SystemSampler {
             }
             if rusageResult == 0 {
                 totalMachTicks = rusage.ri_user_time &+ rusage.ri_system_time
-                memoryFootprintBytes = rusage.ri_phys_footprint
+                memory = ProcessMemory(rss: rusage.ri_resident_size, footprint: rusage.ri_phys_footprint)
             } else {
                 var taskInfo = proc_taskinfo()
                 let taskBytes = proc_pidinfo(
@@ -702,7 +724,7 @@ public actor SystemSampler {
                 )
                 guard taskBytes == MemoryLayout<proc_taskinfo>.size else { continue }
                 totalMachTicks = taskInfo.pti_total_user &+ taskInfo.pti_total_system
-                memoryFootprintBytes = taskInfo.pti_resident_size
+                memory = ProcessMemory(rss: taskInfo.pti_resident_size, footprint: nil)
             }
 
             let key = ProcessKey(
@@ -754,7 +776,7 @@ public actor SystemSampler {
             let appBundle = Self.outermostAppBundlePath(from: resolvedPath)
             let isMainAppBinary = Self.isPrimaryAppExecutable(path: resolvedPath, bundlePath: appBundle)
             let repPriority = isMainAppBinary ? 2 : (appBundle != nil ? 1 : 0)
-            let repWeight = max(cpuPercent, 0) * 1_000_000_000.0 + Double(memoryFootprintBytes)
+            let repWeight = max(cpuPercent, 0) * 1_000_000_000.0 + Double(memory.rankingBytes)
             let terminable = Self.isTerminableUserProcess(
                 pid: pid,
                 uid: bsdInfo.pbi_uid,
@@ -766,7 +788,7 @@ public actor SystemSampler {
 
             if var accumulator = groups[descriptor.groupKey] {
                 accumulator.cpuPercent += max(cpuPercent, 0)
-                accumulator.residentBytes &+= memoryFootprintBytes
+                accumulator.memory.add(memory)
                 accumulator.processCount += 1
                 if descriptor.explanationPriority > accumulator.descriptor.explanationPriority {
                     accumulator.descriptor = descriptor
@@ -792,7 +814,7 @@ public actor SystemSampler {
                 groups[descriptor.groupKey] = ProcessAccumulator(
                     descriptor: descriptor,
                     cpuPercent: max(cpuPercent, 0),
-                    residentBytes: memoryFootprintBytes,
+                    memory: memory,
                     processCount: 1,
                     representativePID: terminable ? pid : nil,
                     representativeStartSeconds: terminable ? bsdInfo.pbi_start_tvsec : nil,
@@ -819,8 +841,10 @@ public actor SystemSampler {
                 explanation: value.descriptor.explanation,
                 category: value.descriptor.category,
                 cpuPercent: min(value.cpuPercent, 100),
-                residentBytes: value.residentBytes,
+                residentBytes: value.memory.rankingBytes,
                 processCount: value.processCount,
+                residentRSSBytes: value.memory.rss,
+                physicalFootprintBytes: value.memory.footprint,
                 representativePID: value.representativePID,
                 representativeStartSeconds: value.representativeStartSeconds,
                 representativeStartMicroseconds: value.representativeStartMicroseconds,

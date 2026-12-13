@@ -23,6 +23,10 @@ public struct ServiceRoute: Hashable, Sendable, CustomReflectable {
     public let kind: ServiceRouteKind
     public var frontendPort: Int? = nil
     public var target: ServiceEndpoint? = nil
+    /// Matched listening socket for this route's localhost target, when resolved from the snapshot.
+    public internal(set) var matchedLocalEndpoint: ServiceEndpoint? = nil
+    public internal(set) var ambiguousLocalTarget = false
+    public internal(set) var sharedLocalEndpoint = false
     public var browserURL: URL? = nil
     /// Frontend only, retained in memory for an explicitly requested HTTPS check.
     /// Never display, log, or copy this address as part of normal route inspection.
@@ -72,7 +76,7 @@ public struct ServiceTraffic: Hashable, Sendable {
     }
 }
 
-public enum ServiceTrafficState: Sendable { case loading, available, unavailable }
+public enum ServiceTrafficState: Sendable { case loading, available, unavailable, notRequested }
 
 public struct ServiceProcess: Hashable, Sendable {
     public var pid: Int32? = nil
@@ -82,6 +86,8 @@ public struct ServiceProcess: Hashable, Sendable {
     public var uid: UInt32? = nil
     /// Kernel process birth timestamp in microseconds, not elapsed time.
     public var startTime: UInt64? = nil
+    /// Redacted, short current-working-directory suffix; never a path.
+    public var cwdSuffix: String? = nil
     public var memoryBytes: UInt64? = nil
     public var cpuTimeSeconds: Double? = nil
     public var establishedConnections: Int? = nil
@@ -98,7 +104,98 @@ public struct ServiceProcess: Hashable, Sendable {
     }
 }
 
+enum ServiceWorkingDirectory {
+    private static let home = NSHomeDirectory()
+    private static let physicalHome = URL(fileURLWithPath: home, isDirectory: true).resolvingSymlinksInPath().path
+    private static let sensitiveNames = [
+        "token", "secret", "password", "passwd", "credential", "apikey", "api_key", "api-key", "private_key",
+        "bearer", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat", "sk-", "sk_", "xox", "akia",
+        "asia", "eyj", "glpat-", "vault", "keychain", "private-key"
+    ]
+
+    private static func isSensitive(_ component: String) -> Bool {
+        let lower = component.lowercased()
+        if sensitiveNames.contains(where: lower.contains) { return true }
+        guard component.utf8.count >= 12 else { return false }
+        if lower.range(of: #"^[a-f0-9]{12,}$"#, options: .regularExpression) != nil { return true }
+        // Treat long mixed-case IDs and opaque base36 runs as credentials,
+        // even when the parent folder looks innocuous.
+        guard component.utf8.count >= 16 else { return false }
+        if component.contains(where: \.isLowercase) && component.contains(where: \.isUppercase) { return true }
+        return component.contains(where: \.isNumber)
+            && component.range(of: #"[A-Za-z0-9]{16,}"#, options: .regularExpression) != nil
+    }
+
+    static func read(for expected: ProcessIdentity, current: (pid_t) -> ProcessIdentity? = ProcessIdentity.current,
+                     readPath: (pid_t) -> String? = readPath) -> String? {
+        guard let path = verifiedPath(for: expected, current: current, readPath: readPath) else { return nil }
+        return suffix(path, homeDirectory: home, physicalHome: physicalHome)
+    }
+
+    /// Absolute paths are transient: only for redaction or resolving a relative local agent config.
+    static func verifiedPath(for expected: ProcessIdentity, current: (pid_t) -> ProcessIdentity? = ProcessIdentity.current,
+                             readPath: (pid_t) -> String? = readPath) -> String? {
+        guard expected.uid == getuid(), current(expected.pid) == expected,
+              let path = readPath(expected.pid), path.hasPrefix("/"), current(expected.pid) == expected else { return nil }
+        return path
+    }
+
+    private static func readPath(_ pid: pid_t) -> String? {
+        var vnode = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout.size(ofValue: vnode))
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &vnode, size) == size else { return nil }
+        return withUnsafeBytes(of: &vnode.pvi_cdir.vip_path) { bytes in
+            guard let end = bytes.firstIndex(of: 0) else { return nil }
+            return String(bytes: bytes[..<end], encoding: .utf8)
+        }
+    }
+
+    static func suffix(_ path: String, homeDirectory: String, physicalHome: String? = nil) -> String? {
+        guard path.hasPrefix("/"), !path.contains("//"), !path.contains("\0") else { return nil }
+        let parts = path.split(separator: "/").map(String.init)
+        let lower = parts.map { $0.lowercased() }
+        guard !lower.contains(where: { $0.hasPrefix(".") }), !parts.contains(where: isSensitive),
+              !lower.starts(with: ["private", "var", "folders"]), !lower.contains("net") else { return nil }
+
+        // The kernel returns the physical vnode path, which may differ from the login home.
+        var start = 0
+        var privateNames = [NSUserName().lowercased(), "localhost",
+                            ProcessInfo.processInfo.hostName.lowercased().components(separatedBy: ".")[0]]
+        for home in [homeDirectory, physicalHome].compactMap({ $0 }) {
+            let components = home.split(separator: "/").map { $0.lowercased() }
+            if let username = components.last { privateNames.append(username) }
+            if lower.starts(with: components) { start = max(start, components.count) }
+        }
+        for index in lower.indices where ["users", "home", "volumes"].contains(lower[index]) {
+            guard index + 1 < parts.count else { return nil }
+            privateNames.append(lower[index + 1])
+            start = max(start, index + 2)
+        }
+        let labels = parts.dropFirst(start).suffix(2)
+        guard !labels.isEmpty, start > 0 || parts.count > 1 else { return nil }
+        // Allow short project slugs only. Never abbreviate rejected labels or splice around them.
+        for label in labels {
+            let value = label.lowercased()
+            guard label.range(of: #"^[A-Za-z][A-Za-z0-9_-]{0,23}\z"#, options: .regularExpression) != nil,
+                  !privateNames.contains(where: { name in
+                      !name.isEmpty && (name.count >= 3 ? value.contains(name) :
+                          value.split(whereSeparator: { $0 == "-" || $0 == "_" }).contains(Substring(name)))
+                  }),
+                  value.range(of: #"[a-f0-9]{12}|[0-9]{6}"#, options: .regularExpression) == nil
+            else { return nil }
+        }
+        return labels.joined(separator: "/")
+    }
+}
+
+struct ServiceSocketKey: Hashable {
+    let kind: ServiceSocketKind
+    let family: ServiceFamily
+    let endpoint: ServiceEndpoint
+}
+
 public struct ServiceListener: Identifiable, Hashable, Sendable {
+    var socketKey: ServiceSocketKey { .init(kind: kind, family: family, endpoint: endpoint) }
     public let kind: ServiceSocketKind
     public let family: ServiceFamily
     public let endpoint: ServiceEndpoint
@@ -285,39 +382,32 @@ public enum NetworkServicesInspector {
         return result
     }
 
-    private static func bsdInfo(_ pid: Int32) -> proc_bsdinfo? {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout.size(ofValue: info))
-        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
-              info.pbi_pid == UInt32(pid) else { return nil }
-        return info
-    }
-
     private static func startTime(_ info: proc_bsdinfo) -> UInt64 {
         info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
     }
 
     static func matchesIdentity(_ expected: ServiceProcess) -> Bool {
         guard let pid = expected.pid, let birth = expected.startTime, birth > 0, let uid = expected.uid,
-              let info = bsdInfo(pid) else { return false }
+              let info = ProcessIdentity.bsdInfo(pid) else { return false }
         return info.pbi_uid == uid && startTime(info) == birth
     }
 
     static func process(pid: Int32, reportedName: String? = nil) -> ServiceProcess {
         let unknown = ServiceProcess(pid: pid, reportedName: reportedName)
-        guard var info = bsdInfo(pid) else { return unknown }
+        guard var info = ProcessIdentity.bsdInfo(pid) else { return unknown }
         let name = withUnsafeBytes(of: &info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         let comm = withUnsafeBytes(of: &info.pbi_comm) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
         var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let path = proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
-        guard let current = bsdInfo(pid), startTime(current) == startTime(info), current.pbi_uid == info.pbi_uid else { return unknown }
+        guard let current = ProcessIdentity.bsdInfo(pid), startTime(current) == startTime(info), current.pbi_uid == info.pbi_uid else { return unknown }
         var isDirectory: ObjCBool = false
         let verified = path.flatMap { $0.hasPrefix("/") && FileManager.default.fileExists(atPath: $0, isDirectory: &isDirectory)
             && !isDirectory.boolValue ? $0 : nil }
         let executableName = verified.map { URL(fileURLWithPath: $0).lastPathComponent } ?? (name.isEmpty ? comm : name)
+        let cwdSuffix = ProcessIdentity(current).flatMap { ServiceWorkingDirectory.read(for: $0) }
         return ServiceProcess(pid: pid, reportedName: reportedName ?? (name.isEmpty ? (comm.isEmpty ? nil : comm) : name),
                               executableName: executableName.isEmpty ? nil : executableName, binaryPath: verified,
-                              uid: info.pbi_uid, startTime: startTime(info))
+                              uid: info.pbi_uid, startTime: startTime(info), cwdSuffix: cwdSuffix)
     }
 
     static func sameTarget(_ expected: ServiceProcess, _ current: ServiceProcess) -> Bool {
@@ -328,7 +418,7 @@ public enum NetworkServicesInspector {
     /// Re-verifies user ownership and kernel birth timestamp immediately before `SIGTERM`.
     /// macOS userland exposes no public token-bound signal syscall without `task_for_pid`.
     public static func terminate(_ expected: ServiceProcess) -> Bool {
-        guard expected.canTerminate, let pid = expected.pid, let info = bsdInfo(pid),
+        guard expected.canTerminate, let pid = expected.pid, let info = ProcessIdentity.bsdInfo(pid),
               sameTarget(expected, ServiceProcess(pid: pid, uid: info.pbi_uid, startTime: startTime(info))) else { return false }
         return kill(pid, SIGTERM) == 0
     }
@@ -378,7 +468,7 @@ extension NetworkServicesInspector {
         var rows: [ServiceListener] = [], inspected = false
         for pid in Set(pids.prefix(Int(count))).sorted() where pid > 0 {
             guard !cancelled() else { return (.failed, []) }
-            guard let before = bsdInfo(pid), before.pbi_uid == uid else { continue }
+            guard let before = ProcessIdentity.bsdInfo(pid), before.pbi_uid == uid else { continue }
             let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
             guard fdBytes > 0 else { continue }
             let fdStride = MemoryLayout<proc_fdinfo>.stride
@@ -411,7 +501,7 @@ extension NetworkServicesInspector {
         return (inspected ? .userOnly : .failed, rows)
     }
 
-    private static func nativeSocket(_ socket: socket_info, tcp: Bool, udp: Bool) -> ServiceListener? {
+    static func nativeSocket(_ socket: socket_info, tcp: Bool, udp: Bool) -> ServiceListener? {
         guard socket.soi_family == AF_INET || socket.soi_family == AF_INET6 else { return nil }
         let kind: ServiceSocketKind
         var inet: in_sockinfo

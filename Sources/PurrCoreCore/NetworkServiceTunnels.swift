@@ -27,14 +27,20 @@ enum NetworkServiceTunnels {
             let reportedName = String(cString: name)
             guard passive.contains(reportedName) || needsArguments.contains(reportedName) else { continue }
             let identity = process(pid, reportedName)
-            let executable = identity.executableName ?? reportedName
-            // Fetch argv only for executables whose route/identity actually needs it.
-            let argv = needsArguments.contains(executable) ? arguments(pid: pid) : []
-            if let tunnel = detect(executable: executable, arguments: argv, process: identity) {
-                result.append(tunnel)
-            }
+            if let tunnel = inspectCandidate(identity, reportedName: reportedName) { result.append(tunnel) }
         }
         return (.available, result.sorted { ($0.agentName, $0.process.pid ?? 0) < ($1.agentName, $1.process.pid ?? 0) })
+    }
+
+    static func inspectCandidate(_ identity: ServiceProcess, reportedName: String,
+                                 matches: (ServiceProcess) -> Bool = NetworkServicesInspector.matchesIdentity,
+                                 readArguments: (pid_t) -> [String] = arguments) -> ServiceTunnel? {
+        // A listener may have populated the PID cache earlier in the refresh.
+        guard let pid = identity.pid, matches(identity) else { return nil }
+        let executable = identity.executableName ?? reportedName
+        let argv = needsArguments.contains(executable) ? readArguments(pid) : []
+        guard matches(identity) else { return nil }
+        return detect(executable: executable, arguments: argv, process: identity)
     }
 
     private static func arguments(pid: pid_t) -> [String] {
@@ -205,14 +211,10 @@ enum NetworkServiceTunnels {
     static func configPath(_ path: String, in process: ServiceProcess) -> String? {
         guard !path.isEmpty else { return nil }
         if path.hasPrefix("/") { return path }
-        guard let pid = process.pid, pid > 0 else { return nil }
-        var cwd = proc_vnodepathinfo()
-        let size = Int32(MemoryLayout.size(ofValue: cwd))
-        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &cwd, size) == size else { return nil }
-        let directory = withUnsafeBytes(of: &cwd.pvi_cdir.vip_path) {
-            String(bytes: $0.prefix(while: { $0 != 0 }), encoding: .utf8)
-        }
-        guard let directory, directory.hasPrefix("/") else { return nil }
+        guard let pid = process.pid, pid > 0, let uid = process.uid,
+              let birth = process.startTime, birth >= 1_000_000 else { return nil }
+        let expected = ProcessIdentity(pid: pid, uid: uid, seconds: birth / 1_000_000, microseconds: birth % 1_000_000)
+        guard let directory = ServiceWorkingDirectory.verifiedPath(for: expected) else { return nil }
         // Never standardize away "..": readConfig must reject directory traversal.
         let relative = path.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
         return directory + "/" + relative

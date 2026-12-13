@@ -1,21 +1,9 @@
 import Darwin
 import Foundation
 
-// A collection owns its children. The launch lock closes the gap between checking
-// cancellation and registering a new child; no later probe can outlive that gate.
-final class ServiceProbeSession: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stopped = false
-    private var child: Process?
-    var cancelled: Bool { lock.withLock { stopped } }
+typealias ServiceProbeSession = BoundedSubprocess
 
-    func cancel() {
-        lock.withLock {
-            stopped = true
-            if let child, child.isRunning { child.terminate() }
-        }
-    }
-
+extension ServiceProbeSession {
     struct Output {
         var status: Int32
         var stdout: String
@@ -24,62 +12,11 @@ final class ServiceProbeSession: @unchecked Sendable {
     }
 
     func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 2.5) -> Output {
-        let process = Process(), out = Pipe(), err = Pipe()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "TAILSCALE_BE_CLI": "1",
-                               "HOME": NSHomeDirectory()]
-        process.standardInput = FileHandle.nullDevice
-        process.standardOutput = out
-        process.standardError = err
-        let handles = [out.fileHandleForReading, err.fileHandleForReading]
-        var fds = handles.map { pollfd(fd: $0.fileDescriptor, events: Int16(POLLIN), revents: 0) }
-        guard fds.allSatisfy({ fcntl($0.fd, F_SETFL, O_NONBLOCK) != -1 }) else { return .failed }
-        do {
-            try lock.withLock {
-                guard !stopped else { throw CancellationError() }
-                try process.run()
-                child = process
-            }
-        } catch { return .failed }
-        defer {
-            lock.withLock {
-                child = nil
-            }
-            if process.isRunning {
-                process.terminate()
-                // A faulty CLI may ignore SIGTERM. Give our own child a bounded
-                // grace period on this worker, never on the main actor.
-                let grace = ProcessInfo.processInfo.systemUptime + 0.15
-                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace { usleep(5_000) }
-                if process.isRunning { _ = kill(process.processIdentifier, SIGKILL) }
-            }
-            handles.forEach { try? $0.close() }
-        }
-
-        // Drain both streams concurrently without readDataToEndOfFile or waitUntilExit:
-        // a slow or malfunctioning CLI must not pin this worker on a full pipe.
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        var data = [Data(), Data()]
-        var buffer = [UInt8](repeating: 0, count: 16_384)
-        while fds.contains(where: { $0.fd >= 0 }) || process.isRunning {
-            guard !cancelled, ProcessInfo.processInfo.systemUptime < deadline else { return .failed }
-            if poll(&fds, nfds_t(fds.count), 20) < 0 {
-                if errno == EINTR { continue }
-                return .failed
-            }
-            for i in fds.indices where fds[i].revents != 0 {
-                let n = read(fds[i].fd, &buffer, buffer.count)
-                if n == 0 { fds[i].fd = -1 }
-                else if n > 0 {
-                    guard data[i].count + n <= (i == 0 ? 8 * 1024 * 1024 : 16 * 1024) else { return .failed }
-                    data[i].append(contentsOf: buffer.prefix(n))
-                } else if errno != EAGAIN && errno != EINTR { return .failed }
-            }
-        }
-        guard !cancelled else { return .failed }
-        return Output(status: process.terminationStatus, stdout: String(decoding: data[0], as: UTF8.self),
-                      stderr: String(decoding: data[1], as: UTF8.self))
+        let environment = ["PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C",
+                           "TAILSCALE_BE_CLI": "1", "HOME": NSHomeDirectory()]
+        guard let output = try? capture(path, arguments, timeout: timeout, environment: environment) else { return .failed }
+        return Output(status: output.status, stdout: String(decoding: output.stdout, as: UTF8.self),
+                      stderr: String(decoding: output.stderr, as: UTF8.self))
     }
 }
 
@@ -90,16 +27,15 @@ public enum NetworkServicesCollector {
                            "/Applications/Tailscale.app/Contents/MacOS/Tailscale"]
 
     /// The callback completes on the main actor before the first traffic sample begins.
-    public static func collect(includeUDP: Bool = false,
+    public static func collect(includeUDP: Bool = false, includeTraffic: Bool = true,
                                onInventory: @escaping @MainActor @Sendable (NetworkServicesSnapshot) -> Void = { _ in })
     async -> NetworkServicesSnapshot? {
-        await phases(inventory: { session in
+        await phases(includeTraffic: includeTraffic, inventory: { session in
             collect(includeUDP: includeUDP, cancelled: { session.cancelled }, command: { session.run($0, $1) },
                     cliPath: cliPaths.first { FileManager.default.isExecutableFile(atPath: $0) })
         }, onInventory: onInventory)
     }
 
-    private typealias FastMetrics = (memoryBytes: UInt64?, cpuTimeSeconds: Double?, establishedConnections: Int?)
     private struct ProcessKey: Hashable {
         let pid: Int32, start: UInt64, uid: UInt32
         init?(_ process: ServiceProcess) {
@@ -109,8 +45,9 @@ public enum NetworkServicesCollector {
     }
 
     static func phases(
+        includeTraffic: Bool = true,
         inventory: @escaping @Sendable (ServiceProbeSession) -> NetworkServicesSnapshot?,
-        fast: @escaping @Sendable (ServiceProcess, () -> Bool) -> (memoryBytes: UInt64?, cpuTimeSeconds: Double?, establishedConnections: Int?) = { ServiceProcessMetrics.fast($0, cancelled: $1) },
+        fast: @escaping @Sendable (ServiceProcess, () -> Bool) -> ServiceProcessMetrics.Sample = { ServiceProcessMetrics.fast($0, cancelled: $1) },
         sample: @escaping @Sendable (ServiceProbeSession, String, [String], TimeInterval) -> ServiceProbeSession.Output = { $0.run($1, $2, timeout: $3) },
         current: @escaping @Sendable (ServiceProcess) -> Bool = { ServiceProcessMetrics.matchesIdentity($0) },
         onInventory: @escaping @MainActor @Sendable (NetworkServicesSnapshot) -> Void
@@ -122,22 +59,29 @@ public enum NetworkServicesCollector {
                     guard !session.cancelled, var snapshot = inventory(session) else {
                         continuation.resume(returning: nil); return
                     }
-                    var metrics: [ProcessKey: FastMetrics] = [:]
-                    updateProcesses(&snapshot) { process in
-                        guard !session.cancelled, let key = ProcessKey(process) else { return }
+                    var metrics: [ProcessKey: ServiceProcessMetrics.Sample] = [:]
+                    updateProcesses(&snapshot) { process, socket in
+                        guard !session.cancelled, let key = ProcessKey(process) else {
+                            process.cwdSuffix = nil
+                            return
+                        }
                         let value = metrics[key] ?? fast(process, { session.cancelled })
                         metrics[key] = value
+                        if key.uid != getuid() || socket.map({ !value.bound.contains($0) }) == true {
+                            process.cwdSuffix = nil
+                        }
                         process.memoryBytes = value.memoryBytes
                         process.cpuTimeSeconds = value.cpuTimeSeconds
                         process.establishedConnections = value.establishedConnections
                     }
-                    snapshot.trafficState = .loading
+                    snapshot.trafficState = includeTraffic ? .loading : .notRequested
                     continuation.resume(returning: session.cancelled ? nil : snapshot)
                 }
             }
             guard let first, !session.cancelled else { return nil }
             await onInventory(first)
             guard !session.cancelled else { return nil }
+            guard includeTraffic else { return first }
             return await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .utility).async {
                     guard !session.cancelled else { continuation.resume(returning: nil); return }
@@ -149,7 +93,7 @@ public enum NetworkServicesCollector {
                     if let byPID, !byPID.isEmpty {
                         snapshot.trafficState = .available
                         var verified: [ProcessKey: Bool] = [:]
-                        updateProcesses(&snapshot) { process in
+                        updateProcesses(&snapshot) { process, _ in
                             guard !session.cancelled, let key = ProcessKey(process), let traffic = byPID[key.pid] else { return }
                             let stillCurrent = verified[key] ?? current(process)
                             verified[key] = stillCurrent
@@ -162,9 +106,13 @@ public enum NetworkServicesCollector {
         } onCancel: { session.cancel() }
     }
 
-    private static func updateProcesses(_ snapshot: inout NetworkServicesSnapshot, _ update: (inout ServiceProcess) -> Void) {
-        for i in snapshot.listeners.indices { update(&snapshot.listeners[i].process) }
-        for i in snapshot.tunnels.indices { update(&snapshot.tunnels[i].process) }
+    private static func updateProcesses(_ snapshot: inout NetworkServicesSnapshot,
+                                        _ update: (inout ServiceProcess, ServiceSocketKey?) -> Void) {
+        for i in snapshot.listeners.indices {
+            let socket = snapshot.listeners[i].socketKey
+            update(&snapshot.listeners[i].process, socket)
+        }
+        for i in snapshot.tunnels.indices { update(&snapshot.tunnels[i].process, nil) }
     }
 
     static func collect(includeUDP: Bool, cancelled: @escaping () -> Bool, command: Command, cliPath: String?,
@@ -242,7 +190,8 @@ public enum NetworkServicesCollector {
             tunnels.append(.init(process: .init(reportedName: "Tailscale"), routes: ts.routes))
         }
         guard !cancelled() else { return nil }
-        let unmatched = attach(tunnels, to: &listeners, localIPs: Set(addresses.keys).union(ts.ips))
+        let unmatched = attach(tunnels, to: &listeners, localIPs: Set(addresses.keys).union(ts.ips),
+                               tcpInventoryComplete: tcp.state == .available)
         return .init(date: Date(), listeners: listeners, tunnels: unmatched, tcpState: tcp.state, udpState: udp.state,
                      firewall: fw, tailscale: ts.state, serveState: ts.serve, funnelState: ts.funnel,
                      passiveState: passive.state)
@@ -392,32 +341,46 @@ public enum NetworkServicesCollector {
         init(from decoder: Decoder) throws {} // only the dictionary's keys are of interest
     }
 
-    static func attach(_ tunnels: [ServiceTunnel], to listeners: inout [ServiceListener], localIPs: Set<String>) -> [ServiceTunnel] {
+    static func attach(_ tunnels: [ServiceTunnel], to listeners: inout [ServiceListener], localIPs: Set<String>,
+                       tcpInventoryComplete: Bool = true) -> [ServiceTunnel] {
         let local = Set(localIPs.compactMap(canonicalIP))
-        func matches(_ target: ServiceEndpoint, _ listener: ServiceListener) -> Bool {
-            guard listener.kind == .tcpListener, listener.endpoint.port == target.port else { return false }
-            let hosts = target.host == "localhost" ? ["127.0.0.1", "::1"] : [target.host]
-            return hosts.contains { host in
-                guard let ip = canonicalIP(host) else { return false }
-                if canonicalIP(listener.endpoint.host) == ip { return true }
-                guard (local.contains(ip) || ip.hasPrefix("127.") || ip == "::1"),
-                      case .all(let family) = listener.binding else { return false }
-                return family == .dual || family == (ip.contains(":") ? .ipv6 : .ipv4)
-            }
+        func matches(_ ip: String, _ listener: ServiceListener) -> Bool {
+            if canonicalIP(listener.endpoint.host) == ip { return true }
+            guard local.contains(ip) || ip.hasPrefix("127.") || ip == "::1",
+                  case .all(let family) = listener.binding else { return false }
+            return family == .dual || family == (ip.contains(":") ? .ipv6 : .ipv4)
         }
         let tcpByPort = Dictionary(grouping: listeners.indices.filter { listeners[$0].kind == .tcpListener },
                                    by: { listeners[$0].endpoint.port })
         var unmatched: [ServiceTunnel] = []
         for tunnel in tunnels {
             var remaining: [ServiceRoute] = []
-            for route in tunnel.routes {
+            for var route in tunnel.routes {
                 guard let target = route.target else { remaining.append(route); continue }
-                var matched = false
-                for i in tcpByPort[target.port] ?? [] where matches(target, listeners[i]) {
-                    if !listeners[i].routes.contains(route) { listeners[i].routes.append(route) }
-                    matched = true
+                // A localhost route does not tell us which family its owner will use.
+                // Retain each candidate on its own row; never silently pick the IPv4 owner.
+                let localhost = target.host.lowercased() == "localhost"
+                let hosts = localhost ? ["127.0.0.1", "::1"] : [target.host].compactMap(canonicalIP)
+                let candidates = (tcpByPort[target.port] ?? []).flatMap { index in
+                    hosts.filter { matches($0, listeners[index]) }.map { (index, $0) }
                 }
-                if !matched { remaining.append(route) }
+                let multipleListeners = Set(candidates.map(\.0)).count > 1
+                // A browser resolves localhost independently and can select a different owner.
+                // Unspecified addresses aren't destinations, even with a single wildcard listener.
+                if !tcpInventoryComplete || multipleListeners || (localhost && candidates.isEmpty) ||
+                    hosts.contains("0.0.0.0") || hosts.contains("::") {
+                    route.browserURL = nil
+                }
+                if candidates.isEmpty { remaining.append(route) }
+                for (index, host) in candidates {
+                    var attached = route
+                    if localhost {
+                        attached.matchedLocalEndpoint = ServiceEndpoint(host: host, port: target.port)
+                    }
+                    attached.ambiguousLocalTarget = multipleListeners
+                    attached.sharedLocalEndpoint = candidates.contains { $0.0 != index && $0.1 == host }
+                    if !listeners[index].routes.contains(attached) { listeners[index].routes.append(attached) }
+                }
             }
             if tunnel.routes.isEmpty || !remaining.isEmpty {
                 var residual = tunnel

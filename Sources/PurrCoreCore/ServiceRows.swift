@@ -69,6 +69,15 @@ public struct ServiceRows: Sendable {
         }
     }
 
-    public func tunnels(for filter: ServiceFilter) -> [ServiceTunnel] { filter == .local ? [] : agents }
+    public func tunnels(for filter: ServiceFilter) -> [ServiceTunnel] {
+        switch filter {
+        case .all, .tunnels: agents
+        case .local: []
+        case .exposed:
+            agents.filter { tunnel in
+                tunnel.routes.contains { [.funnel, .serve, .cloudflare, .sshRemote].contains($0.kind) }
+            }
+        }
+    }
     public func count(_ filter: ServiceFilter) -> Int { listeners(for: filter).count + tunnels(for: filter).count }
 }

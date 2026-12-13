@@ -2,6 +2,53 @@ import XCTest
 @testable import PurrCoreCore
 
 final class SSDHealthTests: XCTestCase {
+    func testListedDiskTimeoutIsNotAnEmptyInventory() throws {
+        let device = ExternalRegistry(id: 1, vendor: nil, product: nil, speed: nil, ioStatistics: nil)
+        func probe(_ args: [String]) throws -> [String: Any] {
+            if args.first == "list" { return ["WholeDisks": ["disk8"]] }
+            if args.first == "apfs" { return [:] }
+            XCTAssertEqual(args, ["info", "-plist", "disk8"])
+            throw SSDHealthReaderError.diskutilTimeout
+        }
+        let reader = SSDHealthReader()
+        XCTAssertThrowsError(try reader.readExternalDisks(plist: probe, registry: { _ in device })) {
+            guard case SSDHealthReaderError.diskutilTimeout = $0 else { return XCTFail("Unexpected error: \($0)") }
+        }
+        var connected = true
+        let disks = try reader.readExternalDisks(plist: probe, registry: { _ in
+            defer { connected = false }
+            return connected ? device : nil
+        })
+        XCTAssertTrue(disks.isEmpty, "A disk that actually disconnected is not an inspection failure")
+    }
+
+    func testDiskutilTimeoutIsBoundedEvenIfChildIgnoresTermination() throws {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let start = ProcessInfo.processInfo.systemUptime
+        let args = ["-c", #"trap '' TERM; echo $$ > "$1"; exec /bin/sleep 15"#, "fixture", marker.path]
+        XCTAssertThrowsError(try DiskutilRunner.run(args, executable: "/bin/sh", timeout: 0.3)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("timed out"))
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - start, 2)
+        let text = try String(contentsOf: marker, encoding: .utf8)
+        let pid = try XCTUnwrap(Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        let deadline = ProcessInfo.processInfo.systemUptime + 1
+        while kill(pid, 0) == 0 && ProcessInfo.processInfo.systemUptime < deadline { usleep(5_000) }
+        XCTAssertEqual(kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+    }
+
+    func testDiskutilDrainsBothPipesPreservesBinaryPlistBytesAndRejectsFailure() throws {
+        let script = #"/bin/dd if=/dev/zero bs=8192 count=32 2>/dev/null; printf '\377'; echo note >&2"#
+        let bytes = try DiskutilRunner.run(["-c", script], executable: "/bin/sh")
+        XCTAssertEqual(bytes.count, 262_145)
+        XCTAssertEqual(bytes.last, 255)
+        XCTAssertThrowsError(try DiskutilRunner.run(["-c", "echo denied >&2; exit 1"], executable: "/bin/sh")) {
+            XCTAssertEqual($0.localizedDescription, "denied")
+        }
+    }
+
     func testHealthScoringPrioritizesCriticalSignals() {
         XCTAssertEqual(
             SSDHealthScoring.status(

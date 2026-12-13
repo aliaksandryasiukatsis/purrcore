@@ -88,11 +88,13 @@ struct DashboardView: View {
                     dashboardToolbar
                     Divider()
                 }
+                ProcessWatchStrip(model: model)
                 detail(for: activeSection)
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 880, minHeight: 600)
+        .environmentObject(model)
         .id(appLanguage)
         .onAppear {
             if let requested = model.requestedDashboardSection {
@@ -259,7 +261,8 @@ private struct OverviewDashboard: View {
             String(describing: MetricFormat.bytes(model.snapshot.memory.totalBytes)),
             String(describing: MetricFormat.pressure(model.snapshot.memory.pressure))
         )
-        guard model.snapshot.memory.swapUsedBytes > 0 else { return base }
+        guard model.snapshot.availability.memory else { return "—" }
+        guard model.snapshot.availability.swap, model.snapshot.memory.swapUsedBytes > 0 else { return base }
         return "\(base) · Swap \(MetricFormat.shortBytes(model.snapshot.memory.swapUsedBytes))"
     }
 
@@ -274,10 +277,10 @@ private struct OverviewDashboard: View {
 
                 MetricHistoryCard(
                     title: tr("Процессор"),
-                    value: MetricFormat.percent(model.snapshot.cpuPercent),
+                    value: model.snapshot.availability.cpu ? MetricFormat.percent(model.snapshot.cpuPercent) : "—",
                     detail: tr("доля от всего Mac"),
                     color: .blue,
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.cpu),
                     yValue: { $0.cpuPercent },
                     extraHeader: {
                         CoreLoadStrip(
@@ -295,35 +298,35 @@ private struct OverviewDashboard: View {
                         value: MetricFormat.percent(gpu),
                         detail: tr("аппаратное ускорение"),
                         color: .indigo,
-                        points: model.displayedHistory,
+                        points: model.displayedHistory.filter { $0.gpuPercent != nil },
                         yValue: { $0.gpuPercent ?? 0 }
                     )
                 }
 
                 MetricHistoryCard(
                     title: tr("Память"),
-                    value: MetricFormat.bytes(model.snapshot.memory.usedBytes),
+                    value: model.snapshot.availability.memory ? MetricFormat.bytes(model.snapshot.memory.usedBytes) : "—",
                     detail: memoryDetail,
                     color: .blue,
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.memory),
                     yValue: { Double($0.memoryUsedBytes) }
                 )
 
                 MetricHistoryCard(
                     title: tr("Сеть"),
-                    value: "↓ \(MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond))",
-                    detail: "↑ \(MetricFormat.compactRate(model.snapshot.network.uploadBytesPerSecond))",
+                    value: model.snapshot.availability.network ? "↓ \(MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond))" : "—",
+                    detail: model.snapshot.availability.network ? "↑ \(MetricFormat.compactRate(model.snapshot.network.uploadBytesPerSecond))" : "—",
                     color: .teal,
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.network),
                     yValue: { $0.networkDownloadBytesPerSecond + $0.networkUploadBytesPerSecond }
                 )
 
                 MetricHistoryCard(
                     title: tr("Диск"),
-                    value: tr("чтение %@", String(describing: MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond))),
-                    detail: tr("запись %@", String(describing: MetricFormat.compactRate(model.snapshot.disk.uploadBytesPerSecond))),
+                    value: model.snapshot.availability.disk ? tr("чтение %@", MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond)) : "—",
+                    detail: model.snapshot.availability.disk ? tr("запись %@", MetricFormat.compactRate(model.snapshot.disk.uploadBytesPerSecond)) : "—",
                     color: .orange,
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.disk),
                     yValue: { $0.diskReadBytesPerSecond + $0.diskWriteBytesPerSecond }
                 )
 
@@ -394,7 +397,9 @@ private struct UsageDashboard: View {
                     UsageUnavailableCard(message: error)
                 } else {
                     LedgerStripCard(items: ledgerItems)
-
+                }
+                SleepAssertionsCard()
+                if model.historyError == nil {
                     VStack(alignment: .leading, spacing: 14) {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -493,6 +498,63 @@ private struct UsageDashboard: View {
             return tr("появится после 2 наблюдаемых разрядов")
         }
         return tr("по %@ последним разрядам", String(describing: estimate.sessionCount))
+    }
+}
+
+private struct SleepAssertionsCard: View {
+    @State private var owners: [SleepAssertionOwner]?
+    @State private var loading = true
+    @State private var refreshID = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(tr("Запросы на бодрствование")).font(.headline)
+                Spacer()
+                if loading {
+                    ProgressView().controlSize(.mini).accessibilityLabel(tr("Проверяю запреты сна"))
+                }
+                Button { refreshID += 1 } label: {
+                    Label(tr("Обновить"), systemImage: "arrow.clockwise")
+                }
+                .controlSize(.small)
+                .disabled(loading)
+                .accessibilityLabel(tr("Обновить список запретов сна"))
+            }
+            if let owners {
+                if owners.isEmpty {
+                    Text(tr("У видимых процессов нет активных запросов."))
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    ownerRow(.preventsSystemSleep, title: tr("Не усыплять Mac"))
+                    ownerRow(.preventsDisplaySleep, title: tr("Не гасить экран"))
+                }
+                Text(tr("Запросы на момент проверки. При работе от батареи macOS может их игнорировать."))
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if !loading {
+                Text(tr("Не удалось получить сведения о запретах сна.")).font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .cardStyle()
+        .task(id: refreshID) {
+            loading = true
+            let result = await Task.detached(priority: .userInitiated) { PowerAssertionsInspector.inspect() }.value
+            guard !Task.isCancelled else { return }
+            owners = result
+            loading = false
+        }
+    }
+
+    private func ownerRow(_ kind: SleepAssertionKind, title: String) -> some View {
+        let names = Set((owners ?? []).filter { $0.kinds.contains(kind) }.map { tr($0.displayName) }).sorted()
+        return HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(title).foregroundStyle(.secondary).fixedSize()
+            Spacer(minLength: 0)
+            Text(names.isEmpty ? "—" : names.joined(separator: ", "))
+                .multilineTextAlignment(.trailing).textSelection(.enabled)
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -608,7 +670,7 @@ private struct ProcessorDashboard: View {
                         Text(tr("Общая загрузка"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        Text(MetricFormat.percent(model.snapshot.cpuPercent))
+                        Text(model.snapshot.availability.cpu ? MetricFormat.percent(model.snapshot.cpuPercent) : "—")
                             .font(.system(size: 26, weight: .semibold))
                             .foregroundStyle(.primary)
                             .monospacedDigit()
@@ -632,7 +694,7 @@ private struct ProcessorDashboard: View {
                 .cardStyle()
 
                 LargeHistoryChart(
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.cpu),
                     color: .blue,
                     yValue: { $0.cpuPercent },
                     yFormat: { MetricFormat.axisPercent($0) },
@@ -673,6 +735,20 @@ private struct MemoryDashboard: View {
     @ObservedObject var model: AppModel
     @State private var scope: ProcessScope = .live
 
+    private var measured: MemorySnapshot? {
+        model.snapshot.availability.memory ? model.snapshot.memory : nil
+    }
+
+    private var swapActivity: String {
+        let memory = model.snapshot.memory
+        guard model.snapshot.availability.memory, memory.hasSwapRate else { return tr("Скорость обмена недоступна") }
+        if memory.swapInBytesPerSecond == 0, memory.swapOutBytesPerSecond == 0 {
+            return tr("Изменений счётчиков не замечено")
+        }
+        return tr("Из Swap: %@ · В Swap: %@", MetricFormat.compactRate(memory.swapInBytesPerSecond),
+                  MetricFormat.compactRate(memory.swapOutBytesPerSecond))
+    }
+
     private var displayedProcesses: [ProcessGroupSample] {
         switch scope {
         case .live:
@@ -692,7 +768,7 @@ private struct MemoryDashboard: View {
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(.secondary)
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(MetricFormat.bytes(model.snapshot.memory.usedBytes))
+                                Text(model.snapshot.availability.memory ? MetricFormat.bytes(model.snapshot.memory.usedBytes) : "—")
                                     .font(.system(size: 26, weight: .semibold))
                                     .foregroundStyle(.primary)
                                     .monospacedDigit()
@@ -704,32 +780,33 @@ private struct MemoryDashboard: View {
                         }
                         Spacer()
                         HStack(spacing: 6) {
-                            Circle()
-                                .fill(MetricFormat.pressureColor(model.snapshot.memory.pressure))
-                                .frame(width: 7, height: 7)
-                            Text(tr("Давление: %@", String(describing: MetricFormat.pressure(model.snapshot.memory.pressure))))
+                            if let measured {
+                                Circle()
+                                    .fill(MetricFormat.pressureColor(measured.pressure))
+                                    .frame(width: 7, height: 7)
+                            }
+                            Text(tr("Давление: %@", measured.map { MetricFormat.pressure($0.pressure) } ?? "—"))
                                 .font(.callout.weight(.medium))
-                                .foregroundStyle(
-                                    model.snapshot.memory.pressure == .normal
-                                        ? Color.secondary
-                                        : MetricFormat.pressureColor(model.snapshot.memory.pressure)
-                                )
+                                .foregroundStyle(measured.map { $0.pressure == .normal ? Color.secondary
+                                    : MetricFormat.pressureColor($0.pressure) } ?? .secondary)
                         }
                     }
 
                     MemoryBar(memory: model.snapshot.memory)
                         .frame(height: 8)
+                        .opacity(measured == nil ? 0 : 1)
+                        .accessibilityHidden(measured == nil)
 
                     HStack(spacing: 0) {
-                        MemoryLegend(label: tr("Приложения"), value: model.snapshot.memory.appBytes, color: .blue)
+                        MemoryLegend(label: tr("Приложения"), value: measured?.appBytes, color: .blue)
                         MemoryLegendDivider()
-                        MemoryLegend(label: tr("Связанная"), value: model.snapshot.memory.wiredBytes, color: .orange)
+                        MemoryLegend(label: tr("Связанная"), value: measured?.wiredBytes, color: .orange)
                         MemoryLegendDivider()
-                        MemoryLegend(label: tr("Сжатая"), value: model.snapshot.memory.compressedBytes, color: .teal)
+                        MemoryLegend(label: tr("Сжатая"), value: measured?.compressedBytes, color: .teal)
                         MemoryLegendDivider()
-                        MemoryLegend(label: tr("Кэш"), value: model.snapshot.memory.cachedBytes, color: .secondary)
+                        MemoryLegend(label: tr("Кэш"), value: measured?.cachedBytes, color: .secondary)
                         MemoryLegendDivider()
-                        MemoryLegend(label: "Swap", value: model.snapshot.memory.swapUsedBytes, color: model.snapshot.memory.swapUsedBytes > 0 ? .orange : .secondary)
+                        MemoryLegend(label: tr("Занято в Swap"), value: model.snapshot.availability.swap ? model.snapshot.memory.swapUsedBytes : nil, color: .secondary)
                     }
                     .background(Color.primary.opacity(0.03))
                     .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
@@ -737,12 +814,19 @@ private struct MemoryDashboard: View {
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .stroke(Color.primary.opacity(0.07), lineWidth: 1)
                     }
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(tr("Обмен со Swap сейчас")).foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Text(swapActivity).monospacedDigit()
+                    }
+                    .font(.callout)
+                    .accessibilityElement(children: .combine)
                 }
                 .cardStyle()
 
                 LargeHistoryChart(
                     title: tr("История памяти"),
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter(\.availability.memory),
                     color: .blue,
                     yValue: { Double($0.memoryUsedBytes) },
                     yFormat: { MetricFormat.shortBytes(UInt64(max($0, 0))) }
@@ -750,8 +834,8 @@ private struct MemoryDashboard: View {
 
                 LargeHistoryChart(
                     title: tr("История Swap"),
-                    trailingText: MetricFormat.bytes(model.snapshot.memory.swapUsedBytes),
-                    points: model.displayedHistory,
+                    trailingText: model.snapshot.availability.swap ? MetricFormat.bytes(model.snapshot.memory.swapUsedBytes) : "—",
+                    points: model.displayedHistory.filter(\.availability.swap),
                     color: .orange,
                     height: 165,
                     yValue: { Double($0.swapUsedBytes) },
@@ -797,6 +881,10 @@ private struct ThroughputDashboard: View {
     @ObservedObject var model: AppModel
     let kind: ThroughputKind
 
+    private var available: Bool {
+        kind == .network ? model.snapshot.availability.network : model.snapshot.availability.disk
+    }
+
     private var read: Double {
         kind == .network ? model.snapshot.network.downloadBytesPerSecond : model.snapshot.disk.downloadBytesPerSecond
     }
@@ -811,17 +899,17 @@ private struct ThroughputDashboard: View {
                 LedgerStripCard(items: [
                     LedgerItem(
                         title: kind == .network ? tr("Получение") : tr("Чтение"),
-                        value: MetricFormat.compactRate(read),
+                        value: available ? MetricFormat.compactRate(read) : "—",
                         subtitle: tr("текущая скорость")
                     ),
                     LedgerItem(
                         title: kind == .network ? tr("Отправка") : tr("Запись"),
-                        value: MetricFormat.compactRate(write),
+                        value: available ? MetricFormat.compactRate(write) : "—",
                         subtitle: tr("текущая скорость")
                     )
                 ])
                 LargeHistoryChart(
-                    points: model.displayedHistory,
+                    points: model.displayedHistory.filter { kind == .network ? $0.availability.network : $0.availability.disk },
                     color: kind == .network ? .teal : .orange,
                     yValue: { point in
                         kind == .network
@@ -1213,7 +1301,7 @@ private struct MemoryLegendDivider: View {
 
 private struct MemoryLegend: View {
     let label: String
-    let value: UInt64
+    let value: UInt64?
     let color: Color
 
     var body: some View {
@@ -1227,7 +1315,7 @@ private struct MemoryLegend: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Text(MetricFormat.bytes(value))
+            Text(value.map(MetricFormat.bytes) ?? "—")
                 .font(.system(size: 13, weight: .semibold))
                 .monospacedDigit()
                 .foregroundStyle(.primary)
@@ -1262,11 +1350,11 @@ private struct TaskMarkerRow: View {
             }
             Spacer()
             if let nearestPoint {
-                Text("CPU \(MetricFormat.percent(nearestPoint.cpuPercent))")
+                Text(nearestPoint.availability.cpu ? "CPU \(MetricFormat.percent(nearestPoint.cpuPercent))" : "CPU —")
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                Text(MetricFormat.bytes(nearestPoint.memoryUsedBytes))
+                Text(nearestPoint.availability.memory ? MetricFormat.bytes(nearestPoint.memoryUsedBytes) : "—")
                     .font(.caption.weight(.medium))
                     .monospacedDigit()
             }

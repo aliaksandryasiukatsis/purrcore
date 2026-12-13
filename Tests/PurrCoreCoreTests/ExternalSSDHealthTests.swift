@@ -33,6 +33,8 @@ final class ExternalSSDHealthTests: XCTestCase {
         XCTAssertEqual(ExternalSSDParsing.candidates(["AllDisksAndPartitions": [whole]], disk: "disk6").count, 1)
         let partitioned: [String: Any] = ["DeviceIdentifier": "disk6", "Partitions": [["DeviceIdentifier": "disk6s1", "Content": "EFI"], ["DeviceIdentifier": "disk6s2", "Content": "Microsoft Basic Data"]]]
         XCTAssertEqual(ExternalSSDParsing.candidates(["AllDisksAndPartitions": [partitioned]], disk: "disk6").count, 2)
+        let malformed: [String: Any] = ["DeviceIdentifier": "disk6", "Partitions": ["invalid"]]
+        XCTAssertTrue(ExternalSSDParsing.candidates(["AllDisksAndPartitions": [malformed]], disk: "disk6").isEmpty)
         XCTAssertTrue(ExternalSSDParsing.isUserFilesystem(["FilesystemType": "exfat", "MountPoint": ""]))
         XCTAssertFalse(ExternalSSDParsing.isUserFilesystem(["FilesystemType": "msdos", "Content": "EFI"]))
     }
@@ -61,11 +63,17 @@ final class ExternalSSDHealthTests: XCTestCase {
             ["DeviceIdentifier": "disk6s3", "Content": "Microsoft Basic Data"]]
         let details: [String: [String: Any]] = [
             "disk7s1": ["VolumeName": "Xcode", "MountPoint": "/Volumes/Xcode"],
-            "disk6s2": ["Content": "Apple_APFS"],
+            "disk6s2": ["Content": "Apple_APFS", "MountPoint": ""],
             "disk6s3": ["FilesystemType": "exfat", "VolumeName": "Data", "MountPoint": "/Volumes/Data"]]
         let result = ExternalSSDParsing.summarize(pools: [pool], candidates: candidates, details: details,
             filesystemStorage: ["disk6s3": SSDSnapshot(totalBytes: 100, freeBytes: 50)], apfsAvailable: true)
         XCTAssertEqual(result.volumes.map(\.name), ["Xcode", "Data"])
+        XCTAssertTrue(result.mountsComplete)
+        var partial = details
+        partial["disk7s1"]?.removeValue(forKey: "MountPoint")
+        let incomplete = ExternalSSDParsing.summarize(pools: [pool], candidates: candidates, details: partial,
+            filesystemStorage: [:], apfsAvailable: true)
+        XCTAssertFalse(incomplete.mountsComplete)
         XCTAssertEqual(result.storage, SSDSnapshot(totalBytes: 600, freeBytes: 250))
     }
 
@@ -79,6 +87,7 @@ final class ExternalSSDHealthTests: XCTestCase {
             filesystemStorage: ["disk6s1": SSDSnapshot(totalBytes: 100, freeBytes: 40)], apfsAvailable: true)
         XCTAssertEqual(result.volumes.count, 2)
         XCTAssertNil(result.volumes[1].mountPoint)
+        XCTAssertTrue(result.mountsComplete, "An explicit unmounted volume is not a failed probe")
         XCTAssertNil(result.storage)
     }
 

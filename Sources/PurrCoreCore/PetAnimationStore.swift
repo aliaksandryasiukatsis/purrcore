@@ -4,11 +4,12 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Imports and stores custom pet animations atomically.
-/// Supports legacy 8-frame transparent PNG strips as well as arbitrary 1...16 frame sheets,
+/// Supports legacy 8-frame transparent PNG strips as well as arbitrary 1...72 frame sheets,
 /// non-PNG formats (JPEG/WebP/HEIC/TIFF/GIF), grids (4×2, 2×4, 1×8, 3×3, custom),
 /// single photos, and built-in background removal via `PetSpriteProcessor`.
 public struct PetAnimationStore: Sendable {
     public static let frameCount = 8
+    private static let maxPersistedFrames = 72
     private let directory: URL
     private var animationURL: URL { directory.appendingPathComponent("animation.png") }
     private var metadataURL: URL { directory.appendingPathComponent("metadata.json") }
@@ -23,13 +24,14 @@ public struct PetAnimationStore: Sendable {
 
     public func load() throws -> [CGImage]? {
         guard FileManager.default.fileExists(atPath: animationURL.path) else { return nil }
-        let storedCount = readStoredFrameCount() ?? Self.frameCount
-        return try frames(in: readStrip(from: animationURL, allowAnyAspect: storedCount < 4), frameCount: storedCount)
+        let storedCount = try readStoredFrameCount()
+        let strip = try readStrip(from: animationURL, storedCount: storedCount)
+        return try frames(in: strip, frameCount: storedCount ?? Self.frameCount)
     }
 
     /// Legacy strict 8-frame horizontal PNG strip import (preserves exact behavior for existing callers & tests).
     public func importAnimation(from url: URL) throws -> [CGImage] {
-        let strip = try readStrip(from: url, allowAnyAspect: false)
+        let strip = try readStrip(from: url, storedCount: nil)
         let result = try frames(in: strip, frameCount: Self.frameCount)
         try persist(stripImage: strip, frameCount: Self.frameCount)
         return result
@@ -59,35 +61,35 @@ public struct PetAnimationStore: Sendable {
     }
 
     private func persist(stripImage: CGImage, frameCount: Int) throws {
+        guard (1...Self.maxPersistedFrames).contains(frameCount) else { throw PetAnimationError.invalidStrip }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
             throw PetAnimationError.invalidStrip
         }
         CGImageDestinationAddImage(destination, stripImage, nil)
-        guard CGImageDestinationFinalize(destination) else { throw PetAnimationError.invalidStrip }
+        // PNG can be much larger than the original compressed artwork. Fail before
+        // replacing a usable pet if the saved file would be refused on next launch.
+        guard CGImageDestinationFinalize(destination), data.length <= PetPhotoStore.maximumInputBytes else {
+            throw PetAnimationError.invalidStrip
+        }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         try (data as Data).write(to: animationURL, options: .atomic)
 
-        if frameCount == Self.frameCount {
-            if FileManager.default.fileExists(atPath: metadataURL.path) {
-                try? FileManager.default.removeItem(at: metadataURL)
-            }
-        } else {
-            let meta = try JSONEncoder().encode(Metadata(frameCount: frameCount))
-            try meta.write(to: metadataURL, options: .atomic)
-        }
+        let meta = try JSONEncoder().encode(Metadata(frameCount: frameCount))
+        try meta.write(to: metadataURL, options: .atomic)
     }
 
-    private func readStoredFrameCount() -> Int? {
-        guard let data = try? Data(contentsOf: metadataURL),
-              let meta = try? JSONDecoder().decode(Metadata.self, from: data),
-              (1...PetSpriteProcessor.maxImportedFrames).contains(meta.frameCount)
-        else { return nil }
+    private func readStoredFrameCount() throws -> Int? {
+        guard FileManager.default.fileExists(atPath: metadataURL.path) else { return nil }
+        let data = try Data(contentsOf: metadataURL)
+        guard let meta = try? JSONDecoder().decode(Metadata.self, from: data),
+              (1...Self.maxPersistedFrames).contains(meta.frameCount)
+        else { throw PetAnimationError.invalidStrip }
         return meta.frameCount
     }
 
-    private func readStrip(from url: URL, allowAnyAspect: Bool) throws -> CGImage {
+    private func readStrip(from url: URL, storedCount: Int?) throws -> CGImage {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size <= PetPhotoStore.maximumInputBytes else {
             throw PetAnimationError.invalidStrip
@@ -99,8 +101,10 @@ public struct PetAnimationStore: Sendable {
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [String: Any],
               let width = properties[kCGImagePropertyPixelWidth as String] as? Int,
               let height = properties[kCGImagePropertyPixelHeight as String] as? Int,
-              width >= (allowAnyAspect ? 16 : 128), height >= 16,
-              (allowAnyAspect || width > height),
+              // Only legacy imports need the eight-frame aspect and minimum size.
+              // Pet Studio bounds the entire strip width, so many wide frames can be shorter than 16 px.
+              width >= (storedCount ?? 128), height >= 1,
+              storedCount != nil || (height >= 16 && width > height),
               width <= 16_384, height <= 4_096,
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,

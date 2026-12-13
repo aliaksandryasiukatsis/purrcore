@@ -18,4 +18,18 @@ final class CounterRateTests: XCTestCase {
 
         XCTAssertEqual(calculator.update(downloadTotal: 100, uploadTotal: 200, timestamp: 11), .zero)
     }
+
+    func testFailureInvalidatesBaselineThenRecoveryReprimes() {
+        var calculator = CounterRateCalculator()
+        _ = calculator.update(downloadTotal: 100, uploadTotal: 200, timestamp: 1)
+        XCTAssertEqual(calculator.update(downloadTotal: 200, uploadTotal: 300, timestamp: 2).downloadBytesPerSecond, 100)
+        XCTAssertNil(calculator.update(totals: nil, timestamp: 3))
+        XCTAssertNil(calculator.update(totals: (9_000_000, 8_000_000), timestamp: 4))
+        let recovered = calculator.update(totals: (9_000_100, 8_000_200), timestamp: 5)
+        XCTAssertEqual(recovered?.downloadBytesPerSecond, 100)
+        XCTAssertEqual(recovered?.uploadBytesPerSecond, 200)
+        XCTAssertNil(calculator.update(totals: (0, 0), timestamp: 6))
+        XCTAssertNil(calculator.update(totals: (100, 100), timestamp: 6))
+        XCTAssertEqual(calculator.update(totals: (100, 100), timestamp: 7), .zero)
+    }
 }

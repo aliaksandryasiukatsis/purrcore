@@ -15,18 +15,22 @@ final class ServiceRowsTests: XCTestCase {
                                 serveState: .notRequested, funnelState: .notRequested, passiveState: .available)
     }
 
-    func testFiltersClassifyLocalRouteAsExposedAndAlwaysCountUnmatchedAgentsExceptLocal() {
+    func testExposedExcludesLocalForwardsAndPassiveAgents() {
         let local = listener(1, 631)
         let routed = listener(2, 11434, routes: [.init(kind: .funnel)])
         let lan = listener(3, 80, binding: .all(.ipv4))
-        let agent = ServiceTunnel(process: .init(pid: 4, reportedName: "ngrok"), routes: [])
-        let shot = snapshot([local, routed, lan], [agent])
+        let kinds: [ServiceRouteKind] = [.agent, .sshLocal, .sshDynamic, .funnel, .serve, .cloudflare, .sshRemote]
+        let tunnels = kinds.enumerated().map { index, kind in
+            ServiceTunnel(process: .init(pid: Int32(4 + index)), routes: [.init(kind: kind)])
+        }
+        let passive = ServiceTunnel(process: .init(pid: 11, reportedName: "ngrok"), routes: [])
+        let shot = snapshot([local, routed, lan], tunnels + [passive])
         let rows = ServiceRows(snapshot: shot, query: "")
-        XCTAssertEqual(ServiceFilter.allCases.map { rows.count($0) }, [4, 3, 2, 1])
+        XCTAssertEqual(ServiceFilter.allCases.map { rows.count($0) }, [11, 6, 9, 1])
         XCTAssertEqual(rows.listeners(for: .local), [local])
         XCTAssertEqual(rows.listeners(for: .tunnels), [routed])
         XCTAssertEqual(Set(rows.listeners(for: .exposed)), [routed, lan])
-        XCTAssertEqual(rows.tunnels(for: .exposed), [agent])
+        XCTAssertEqual(Set(rows.tunnels(for: .exposed)), Set(tunnels.suffix(4)))
         XCTAssertEqual(rows.count(.tunnels), shot.tunnelCount)
     }
 

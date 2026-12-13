@@ -23,7 +23,8 @@ struct PetStudioView: View {
     @State private var sourceFileName: String?
     @State private var options = PetImportOptions()
     @State private var processed: PetProcessedSprite?
-    @State private var isProcessing = false
+    @State private var isLoadingSource = false
+    @State private var previewOptions: PetImportOptions?
     @State private var errorMessage: String?
     @State private var isDropTargeted = false
     @State private var previewCPU: Double = 38
@@ -50,7 +51,15 @@ struct PetStudioView: View {
         .frame(minWidth: 760, minHeight: 560)
         .id(appLanguage)
         .onChange(of: options) { _, _ in
-            reprocessCurrentSource()
+            guard !isLoadingSource, previewOptions != options else { return }
+            reprocessCurrentSource(debounce: true)
+        }
+        .onAppear {
+            if processingTask?.isCancelled == true {
+                isLoadingSource = false
+                if sourceFrames.isEmpty { processingTask = nil }
+                else { reprocessCurrentSource(debounce: false) }
+            }
         }
         .onDisappear {
             processingTask?.cancel()
@@ -100,6 +109,7 @@ struct PetStudioView: View {
 
             if let processed, processed.allExtractedFrames.count >= 2, !processed.detectedSinglePhoto {
                 frameFilmstripCard(processed)
+                    .disabled(!canApply)
             }
 
             aiPromptCard
@@ -548,7 +558,7 @@ struct PetStudioView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if isProcessing {
+                if processingTask != nil {
                     ProgressView().controlSize(.mini)
                 } else if let processed {
                     Text(tr("%@ кадр. · %@×%@", String(processed.frames.count), String(processed.columns), String(processed.rows)))
@@ -660,6 +670,10 @@ struct PetStudioView: View {
         }
     }
 
+    private var canApply: Bool {
+        processed != nil && processingTask == nil && previewOptions == options && !model.importingPetAsset
+    }
+
     private var bottomBar: some View {
         HStack(spacing: 10) {
             if model.petAnimation != nil {
@@ -676,7 +690,7 @@ struct PetStudioView: View {
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.defaultAction)
-            .disabled(processed == nil || isProcessing || model.importingPetAsset)
+            .disabled(!canApply)
         }
         .padding(.horizontal, 16)
         .frame(height: 48)
@@ -774,80 +788,73 @@ struct PetStudioView: View {
     }
 
     private func loadFromURL(_ url: URL) {
-        errorMessage = nil
-        isProcessing = true
-        processingTask?.cancel()
-        processingTask = Task { @MainActor in
+        loadSource(label: url.lastPathComponent) {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                let loaded = try await Task.detached(priority: .userInitiated) {
-                    try PetSpriteProcessor.loadSourceImage(from: url)
-                }.value
-                guard !Task.isCancelled else { return }
-                sourceFrames = loaded.frames
-                sourceImage = loaded.frames.first
-                sourceWasAnimated = loaded.isAnimated
-                sourceFileName = url.lastPathComponent
-                options.excludedFrameIndices = []
-                options.autoOrderFrames = false
-                reprocessCurrentSource()
-            } catch {
-                guard !Task.isCancelled else { return }
-                isProcessing = false
-                errorMessage = tr(error.localizedDescription)
-            }
+            return try PetSpriteProcessor.loadSourceImage(from: url)
         }
     }
 
     private func loadFromData(_ data: Data, label: String) {
+        loadSource(label: label) { try PetSpriteProcessor.loadSourceImage(from: data) }
+    }
+
+    private func loadSource(label: String, decode: @escaping @Sendable () throws -> (frames: [CGImage], isAnimated: Bool)) {
         errorMessage = nil
-        isProcessing = true
-        processingTask?.cancel()
-        processingTask = Task { @MainActor in
+        isLoadingSource = true
+        previewOptions = nil
+        let previous = processingTask
+        previous?.cancel()
+        processingTask = Task(priority: .userInitiated) { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled else { return }
             do {
-                let loaded = try await Task.detached(priority: .userInitiated) {
-                    try PetSpriteProcessor.loadSourceImage(from: data)
-                }.value
-                guard !Task.isCancelled else { return }
+                async let decoding = decode()
+                let loaded = try await decoding
+                try Task.checkCancellation()
                 sourceFrames = loaded.frames
                 sourceImage = loaded.frames.first
                 sourceWasAnimated = loaded.isAnimated
                 sourceFileName = label
                 options.excludedFrameIndices = []
                 options.autoOrderFrames = false
-                reprocessCurrentSource()
+                isLoadingSource = false
+                processingTask = nil
+                reprocessCurrentSource(debounce: false)
             } catch {
                 guard !Task.isCancelled else { return }
-                isProcessing = false
+                isLoadingSource = false
+                processingTask = nil
                 errorMessage = tr(error.localizedDescription)
             }
         }
     }
 
-    private func reprocessCurrentSource() {
-        guard !sourceFrames.isEmpty else {
-            isProcessing = false
-            return
-        }
-        let framesCopy = sourceFrames
+    private func reprocessCurrentSource(debounce: Bool) {
+        guard !sourceFrames.isEmpty else { return }
+        let frames = sourceFrames
         let animated = sourceWasAnimated
         let currentOptions = options
-        isProcessing = true
+        previewOptions = currentOptions
         errorMessage = nil
-        processingTask?.cancel()
-        processingTask = Task { @MainActor in
+        // A cancelled render can still be inside ImageIO/Vision. Wait for it before starting
+        // another, and use a structured child so cancellation reaches the frame loops.
+        let previous = processingTask
+        previous?.cancel()
+        processingTask = Task(priority: .userInitiated) { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled else { return }
             do {
-                let result = try await Task.detached(priority: .userInitiated) {
-                    try PetSpriteProcessor.process(sourceFrames: framesCopy, isAnimated: animated, options: currentOptions)
-                }.value
-                guard !Task.isCancelled else { return }
+                if debounce { try await Task.sleep(for: .milliseconds(100)) }
+                async let rendering = PetSpriteProcessor.process(sourceFrames: frames, isAnimated: animated, options: currentOptions)
+                let result = try await rendering
+                try Task.checkCancellation()
                 processed = result
-                isProcessing = false
+                processingTask = nil
             } catch {
                 guard !Task.isCancelled else { return }
-                processed = nil
-                isProcessing = false
+                previewOptions = nil
+                processingTask = nil
                 errorMessage = tr(error.localizedDescription)
             }
         }
@@ -873,7 +880,7 @@ struct PetStudioView: View {
     }
 
     private func applyPet() {
-        guard let processed else { return }
+        guard canApply, let processed else { return }
         Task { @MainActor in
             do {
                 try await model.applyProcessedPet(processed)

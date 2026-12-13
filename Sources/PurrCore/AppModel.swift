@@ -68,8 +68,9 @@ enum AppDefaults {
     }
 }
 
-enum HardwareFocusArea: String, Sendable {
+enum HardwareFocusArea: Equatable, Sendable {
     case displays
+    case display(String)
     case ports
     case peripherals
     case power
@@ -361,6 +362,23 @@ final class AppModel: ObservableObject {
     @Published private(set) var battery: BatterySnapshot?
     @Published private(set) var usageReport = UsageReport.empty
     @Published private(set) var isPetResting = false
+    @Published private(set) var processWatch: ProcessWatch?
+    private let exitWatcher = ProcessExitWatcher()
+    private var watchAuthorization: Task<Bool, Never>?
+
+    enum ProcessWatch {
+        case watching(name: String, pid: Int32)
+        case exited(name: String, pid: Int32)
+        case unavailable
+
+        var message: String {
+            switch self {
+            case let .watching(name, pid): tr("Жду завершения: %@ · PID %@", tr(name), String(pid))
+            case let .exited(name, pid): tr("Процесс завершился: %@ · PID %@", tr(name), String(pid))
+            case .unavailable: tr("Не удалось подтвердить процесс. Выберите его снова.")
+            }
+        }
+    }
     let networkServices = NetworkServicesState()
     @Published private(set) var hardware = HardwareSnapshot.empty
     @Published private(set) var hardwareLoading = false
@@ -414,8 +432,8 @@ final class AppModel: ObservableObject {
     private var activeSurfaces: Set<ActiveSurface> = []
     private var forceProcessSampleNextTick = false
     private var idleSince: Date?
-    private var highPressureSince: Date?
-    private var highCPUSince: Date?
+    private var highPressure = SustainedLoadStreak()
+    private var highCPU = SustainedLoadStreak()
     private var smartAlertTracker = SmartAlertTracker()
 
     private static let dockBaselineDefaultsKey = "purrcore.dockBaseline.v1"
@@ -481,6 +499,31 @@ final class AppModel: ObservableObject {
     deinit {
         monitorTask?.cancel()
         ssdDebounceTask?.cancel()
+    }
+
+    func watchUntilExit(_ sample: ProcessGroupSample) {
+        guard let pid = sample.representativePID else { return }
+        let name = sample.displayName
+        let armed = exitWatcher.watch(sample) { [weak self] outcome in
+            guard let self else { return }
+            let authorization = self.watchAuthorization
+            self.watchAuthorization = nil
+            switch outcome {
+            case .exited:
+                self.processWatch = .exited(name: name, pid: pid)
+                SmartAlertNotifier.postProcessExit(name: tr(name), pid: pid, authorization: authorization)
+            case .unavailable:
+                self.processWatch = .unavailable
+            }
+        }
+        processWatch = armed ? .watching(name: name, pid: pid) : .unavailable
+        watchAuthorization = armed ? SmartAlertNotifier.requestAuthorizationIfNeeded() : nil
+    }
+
+    func clearProcessWatch() {
+        exitWatcher.cancel()
+        watchAuthorization = nil
+        processWatch = nil
     }
 
     func setSurface(_ surface: ActiveSurface, active: Bool) {
@@ -684,6 +727,7 @@ final class AppModel: ObservableObject {
     }
 
     func handleSystemWillSleep() {
+        resetAlertStreaks()
         let currentBattery = StorageAndPowerSampler.sampleBattery()
         battery = currentBattery
         usageTracker.suspend(at: .now, battery: currentBattery)
@@ -695,6 +739,7 @@ final class AppModel: ObservableObject {
     }
 
     func handleSystemDidWake() {
+        resetAlertStreaks()
         let currentBattery = StorageAndPowerSampler.sampleBattery()
         battery = currentBattery
         usageTracker.resume(at: .now, battery: currentBattery)
@@ -704,6 +749,13 @@ final class AppModel: ObservableObject {
             guard let self else { return }
             await self.persistUsage(reload: self.hasVisibleHistorySurface)
         }
+    }
+
+    private func resetAlertStreaks() {
+        highCPU = SustainedLoadStreak()
+        highPressure = SustainedLoadStreak()
+        smartAlertTracker.resetSustainedStreaks()
+        updateDiagnosticVerdict(now: .now)
     }
 
     func refreshHardware(force: Bool = false) {
@@ -717,16 +769,21 @@ final class AppModel: ObservableObject {
         let inspector = hardwareInspector
         let config = haPowerConfig
         let client = haPowerClient
-        let token = config.isConfigured ? HomeAssistantTokenStore.loadToken() : ""
 
         Task { [weak self] in
             async let plugReading: HomeAssistantPlugReading? = config.isConfigured
-                ? await client.fetchReading(config: config, token: token)
+                ? await client.fetchReading(config: config)
                 : nil
             let sampled = await Task.detached(priority: .utility) {
                 inspector.sample(externalPlug: nil)
             }.value
             let resolvedPlug = await plugReading
+            guard let self else { return }
+            self.hardwareLoading = false
+            guard config == self.haPowerConfig else {
+                self.refreshHardware(force: true)
+                return
+            }
             let combined = HardwareSnapshot(
                 capturedAt: sampled.capturedAt,
                 displays: sampled.displays,
@@ -738,9 +795,7 @@ final class AppModel: ObservableObject {
                 macSymbolName: sampled.macSymbolName,
                 macFormFactor: sampled.macFormFactor
             )
-            guard let self else { return }
             self.hardware = combined
-            self.hardwareLoading = false
             self.updateDiagnosticVerdict(now: combined.capturedAt)
         }
     }
@@ -758,38 +813,22 @@ final class AppModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.dockBaselineDefaultsKey)
     }
 
-    func saveHomeAssistantPowerConfig(_ config: HomeAssistantPlugConfig, token: String?) {
+    func saveHomeAssistantPowerConfig(_ config: HomeAssistantPlugConfig, token: String?) -> Bool {
+        if let token, !HomeAssistantTokenStore.saveToken(token, origin: config.baseURL) { return false }
         haPowerConfig = config
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: Self.haPowerConfigDefaultsKey)
         }
-        if let token {
-            HomeAssistantTokenStore.saveToken(token)
-        }
         refreshHardware(force: true)
+        return true
     }
 
     private func updateDiagnosticVerdict(now: Date) {
-        if snapshot.availability.memory && (snapshot.memory.pressure == .warning || snapshot.memory.pressure == .critical) {
-            if highPressureSince == nil { highPressureSince = now }
-        } else {
-            highPressureSince = nil
-        }
-
-        if snapshot.availability.cpu && snapshot.cpuPercent >= 85.0 {
-            if highCPUSince == nil { highCPUSince = now }
-        } else {
-            highCPUSince = nil
-        }
-
-        let pressureDuration = highPressureSince.map { now.timeIntervalSince($0) } ?? 0
-        let cpuDuration = highCPUSince.map { now.timeIntervalSince($0) } ?? 0
-
         let next = DiagnosticVerdictEngine.evaluate(
             snapshot: snapshot,
             hardware: hardware,
-            sustainedPressureSeconds: pressureDuration,
-            sustainedHighCPUSeconds: cpuDuration,
+            sustainedPressureSeconds: highPressure.duration,
+            sustainedHighCPUSeconds: highCPU.duration,
             now: now
         )
         if diagnosticVerdict != next {
@@ -817,6 +856,7 @@ final class AppModel: ObservableObject {
         terminationWaiters.append(completion)
         guard !isPreparingForTermination else { return }
         isPreparingForTermination = true
+        clearProcessWatch()
         networkServices.setServicesContext(visible: false)
         monitorTask?.cancel()
         ssdDebounceTask?.cancel()
@@ -966,6 +1006,8 @@ final class AppModel: ObservableObject {
 
             let sampled = await sampler.sample(includeProcesses: includeProcesses)
             snapshot = sampled
+            highPressure.observe(sampled.availability.memory && sampled.memory.pressure != .normal, at: sampled.timestamp)
+            highCPU.observe(sampled.availability.cpu && sampled.cpuPercent >= SmartAlertTracker.highCPUThresholdPercent, at: sampled.timestamp)
             updateDiagnosticVerdict(now: sampled.timestamp)
 
             if activeSurfaces.contains(.dashboard) && tick > 0 && tick.isMultiple(of: 10) {
@@ -994,7 +1036,7 @@ final class AppModel: ObservableObject {
             if tick == 0 || tick.isMultiple(of: 60) || (includeProcesses && activeSurfaces.contains(.popover)) {
                 ssd = StorageAndPowerSampler.sampleSSD()
             }
-            if sampled.availability.cpu, UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled) {
+            if UserDefaults.standard.bool(forKey: AppDefaults.smartAlertsEnabled) {
                 let alertEvents = smartAlertTracker.evaluate(
                     snapshot: sampled,
                     ssd: ssd,

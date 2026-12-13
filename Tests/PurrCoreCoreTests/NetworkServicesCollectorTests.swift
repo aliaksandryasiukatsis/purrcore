@@ -81,7 +81,10 @@ final class NetworkServicesCollectorTests: XCTestCase {
         var sockets = [row("127.0.0.1", .ipv4, .loopback), row("*", .ipv6, .all(.ipv6)),
                        row("*", .ipv4, .all(.ipv4)), row("*", .dual, .all(.dual), .udpBound)]
         let result = Collector.attach([tunnel, agent], to: &sockets, localIPs: ["100.80.24.1"])
-        XCTAssertEqual(sockets.map(\.routes), [[funnel], [], [funnel, serve], []])
+        var shared = funnel
+        shared.ambiguousLocalTarget = true
+        shared.sharedLocalEndpoint = true
+        XCTAssertEqual(sockets.map(\.routes), [[shared], [], [shared, serve], []])
         XCTAssertEqual(result.map(\.routes), [[unmatched], []])
         XCTAssertEqual(result.last?.agentName, "localtunnel")
     }
@@ -155,8 +158,8 @@ final class NetworkServicesCollectorTests: XCTestCase {
     }
 
     func testUserOnlyFallbackAttachesCloudflareAndPreservesNativeIdentity() throws {
-        let row = nativeRow(), origin = URL(string: "http://127.0.0.1:4177")!
-        let route = ServiceRoute(kind: .cloudflare, target: row.endpoint, browserURL: origin)
+        let row = nativeRow(), origin = URL(string: "http://localhost:4177")!
+        let route = ServiceRoute(kind: .cloudflare, target: .init(host: "localhost", port: 4177), browserURL: origin)
         var calls = 0
         let result = try XCTUnwrap(Collector.collect(includeUDP: false, cancelled: { false }, command: { _, args in
             args.last == "tcp" ? self.denied : .failed
@@ -172,7 +175,10 @@ final class NetworkServicesCollectorTests: XCTestCase {
         XCTAssertEqual(result.tcpState, .userOnly)
         XCTAssertEqual(result.udpState, .notRequested)
         XCTAssertEqual(result.listeners.map(\.process), [row.process])
-        XCTAssertEqual(result.listeners.flatMap(\.routes), [route])
+        let attached = try XCTUnwrap(result.listeners.first?.routes.first)
+        XCTAssertEqual(attached.matchedLocalEndpoint, row.endpoint)
+        XCTAssertEqual(attached.kind, .cloudflare)
+        XCTAssertNil(attached.browserURL, "A user-only inventory cannot rule out another IPv6 owner")
         XCTAssertTrue(result.tunnels.isEmpty)
         XCTAssertEqual(result.tunnelCount, 1)
     }
@@ -255,23 +261,54 @@ final class NetworkServicesCollectorTests: XCTestCase {
         var events: [String] { lock.withLock { values } }
     }
 
-    private func phaseFixture() -> NetworkServicesSnapshot {
+    private func phaseFixture(tcpState: ServiceProbeState = .userOnly) -> NetworkServicesSnapshot {
         var row = nativeRow()
         var other = nativeRow()
         other.process.pid = 72
         row.routes = [.init(kind: .cloudflare, target: row.endpoint)]
         return NetworkServicesSnapshot(date: Date(), listeners: [row, other],
                                        tunnels: [.init(process: row.process, routes: [], agentName: "caddy")],
-                                       tcpState: .userOnly, udpState: .notRequested, firewall: .unavailable,
+                                       tcpState: tcpState, udpState: .notRequested, firewall: .unavailable,
                                        tailscale: .notInstalled, serveState: .notRequested, funnelState: .notRequested,
                                        passiveState: .available)
+    }
+
+    func testCheckoutRequiresExactSocketOwnershipNotJustANetstatPID() async throws {
+        var snapshot = phaseFixture(tcpState: .available)
+        var match = nativeRow()
+        match.process.uid = getuid()
+        match.process.cwdSuffix = "project/api"
+        let otherFamily = ServiceListener(kind: match.kind, family: .ipv6, endpoint: match.endpoint,
+                                      process: match.process, binding: .loopback)
+        let otherKind = ServiceListener(kind: .udpBound, family: match.family, endpoint: match.endpoint,
+                                    process: match.process, binding: .loopback)
+        let otherPort = ServiceListener(kind: match.kind, family: match.family, endpoint: .init(host: "127.0.0.1", port: 5000),
+                                        process: match.process, binding: .loopback)
+        snapshot.listeners = [match, otherKind, otherFamily, otherPort]
+        let fixture = snapshot, actual = match.socketKey
+        let result = await Collector.phases(includeTraffic: false, inventory: { _ in fixture },
+            fast: { _, _ in .init(bound: [actual]) }, onInventory: { first in
+                XCTAssertEqual(first.listeners.map(\.process.cwdSuffix), ["project/api", nil, nil, nil])
+            })
+        XCTAssertEqual(result?.listeners.compactMap(\.process.cwdSuffix), ["project/api"])
+    }
+
+    func testInventoryOnlySkipsNettopAndStillCollectsFastMetrics() async {
+        let fixture = phaseFixture()
+        let result = await Collector.phases(includeTraffic: false, inventory: { _ in fixture },
+            fast: { _, _ in .init(memoryBytes: 42) }, sample: { _, _, _, _ in
+                XCTFail("Inventory must not invoke nettop"); return .failed
+            }, onInventory: { XCTAssertEqual($0.trafficState, .notRequested) })
+        XCTAssertEqual(result?.trafficState, .notRequested)
+        XCTAssertEqual(result?.listeners.first?.process.memoryBytes, 42)
+        XCTAssertNil(result?.listeners.first?.process.traffic)
     }
 
     func testFirstPhasePublishesFastMetricsBeforeNettopAndLateTrafficChecksIdentity() async throws {
         let events = Events(), fixture = phaseFixture()
         let final = await Collector.phases(inventory: { _ in fixture }, fast: { process, _ in
             events.add("fast \(process.pid ?? 0)")
-            return (1234, 4.5, 0)
+            return .init(memoryBytes: 1234, cpuTimeSeconds: 4.5, establishedConnections: 0)
         }, sample: { _, path, args, timeout in
             XCTAssertEqual(events.events.last, "published")
             XCTAssertEqual(path, "/usr/bin/nettop")
@@ -305,7 +342,7 @@ final class NetworkServicesCollectorTests: XCTestCase {
     func testEmptyFailedOrMalformedTrafficKeepsInventoryAndDoesNotInventZero() async throws {
         let fixture = phaseFixture()
         for result in [Output.failed, ok("unknown"), ok(",bytes_in,bytes_out,")] {
-            let final = await Collector.phases(inventory: { _ in fixture }, fast: { _, _ in (nil, nil, nil) },
+            let final = await Collector.phases(inventory: { _ in fixture }, fast: { _, _ in .init() },
                                                sample: { _, _, _, _ in result },
                                                current: { _ in XCTFail(); return false }, onInventory: { _ in })
             let snapshot = try XCTUnwrap(final)
@@ -319,7 +356,7 @@ final class NetworkServicesCollectorTests: XCTestCase {
         let marker = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: marker) }
         let task = Task {
-            await Collector.phases(inventory: { _ in fixture }, fast: { _, _ in (nil, nil, nil) },
+            await Collector.phases(inventory: { _ in fixture }, fast: { _, _ in .init() },
                                    sample: { session, _, _, _ in
                 XCTAssertEqual(events.events, ["published"])
                 return session.run("/bin/sh", ["-c", #"echo $$ > "$1"; exec /bin/sleep 15"#, "fixture", marker.path], timeout: 8)

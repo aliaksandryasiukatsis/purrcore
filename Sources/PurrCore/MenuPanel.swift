@@ -45,6 +45,7 @@ struct MenuPanel: View {
         VStack(spacing: 0) {
             updateBanner
             header
+            ProcessWatchStrip(model: model)
             Divider()
             summary
             Divider()
@@ -53,6 +54,7 @@ struct MenuPanel: View {
             footer
         }
         .frame(width: 404)
+        .environmentObject(model)
         .background(.ultraThinMaterial)
         .id(appLanguage)
         .onChange(of: statusMetric) { _, _ in
@@ -104,6 +106,21 @@ struct MenuPanel: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(Color.blue.opacity(0.07))
+            Divider()
+        case .failed(let message):
+            HStack(spacing: 8) {
+                Text(message)
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(tr("Проверить обновления")) {
+                    updater.checkForUpdates(manual: true)
+                }
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
             Divider()
         default:
             EmptyView()
@@ -161,29 +178,33 @@ struct MenuPanel: View {
                     Text(tr("Память"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Text("\(MetricFormat.bytes(model.snapshot.memory.usedBytes)) / \(MetricFormat.bytes(model.snapshot.memory.totalBytes))")
+                    Text(model.snapshot.availability.memory
+                         ? "\(MetricFormat.bytes(model.snapshot.memory.usedBytes)) / \(MetricFormat.bytes(model.snapshot.memory.totalBytes))"
+                         : "—")
                         .font(.system(size: 12.5, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
                     Spacer()
-                    HStack(spacing: 5) {
-                        Circle()
-                            .fill(MetricFormat.pressureColor(model.snapshot.memory.pressure))
-                            .frame(width: 6, height: 6)
-                        Text(MetricFormat.pressure(model.snapshot.memory.pressure))
-                            .font(.caption)
-                            .foregroundStyle(
-                                model.snapshot.memory.pressure == .normal
-                                    ? Color.secondary
-                                    : MetricFormat.pressureColor(model.snapshot.memory.pressure)
-                            )
+                    if model.snapshot.availability.memory {
+                        HStack(spacing: 5) {
+                            Circle()
+                                .fill(MetricFormat.pressureColor(model.snapshot.memory.pressure))
+                                .frame(width: 6, height: 6)
+                            Text(MetricFormat.pressure(model.snapshot.memory.pressure))
+                                .font(.caption)
+                                .foregroundStyle(model.snapshot.memory.pressure == .normal
+                                    ? Color.secondary : MetricFormat.pressureColor(model.snapshot.memory.pressure))
+                        }
                     }
                 }
 
-                MemoryBar(memory: model.snapshot.memory)
+                if model.snapshot.availability.memory {
+                    MemoryBar(memory: model.snapshot.memory)
+                }
 
-                if model.snapshot.memory.swapUsedBytes > 0 {
-                    let swapElevated = model.snapshot.memory.pressure != .normal && model.snapshot.memory.swapUsedBytes >= 1_073_741_824
+                if model.snapshot.availability.swap, model.snapshot.memory.swapUsedBytes > 0 {
+                    let swapElevated = model.snapshot.availability.memory && model.snapshot.memory.pressure != .normal
+                        && model.snapshot.memory.swapUsedBytes >= 1_073_741_824
                     HStack {
                         Text("Swap")
                             .foregroundStyle(.secondary)
@@ -234,9 +255,7 @@ struct MenuPanel: View {
 
             telemetryLedgerStrip
 
-            diagnosticVerdictRow
-
-            liveWarningBanner
+            priorityStrip
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 13)
@@ -255,12 +274,18 @@ struct MenuPanel: View {
         let summary = model.networkServices.snapshot.map {
             tr("%@ · туннели: %@", $0.tcpState.isUsable ? String($0.tcpCount) : "—", String($0.tunnelCount))
         }
-        return summaryRow(tr("Службы и туннели"), icon: "network", summary: summary) {
+        let age = model.networkServices.snapshot.map { snapshot in
+            let seconds = max(0, Int(Date().timeIntervalSince(snapshot.date)))
+            if seconds < 60 { return tr("%@ с назад", String(seconds)) }
+            if seconds < 3600 { return tr("%@ мин назад", String(seconds / 60)) }
+            return tr("%@ ч назад", String(seconds / 3600))
+        }
+        return summaryRow(tr("Службы и туннели"), icon: "network", summary: summary, age: age) {
             onOpenDashboard(.services, nil)
         }
     }
 
-    private func summaryRow(_ title: String, icon: String, summary: String?, action: @escaping () -> Void) -> some View {
+    private func summaryRow(_ title: String, icon: String, summary: String?, age: String? = nil, action: @escaping () -> Void) -> some View {
         return Button {
             NSApp.activate(ignoringOtherApps: true)
             action()
@@ -279,11 +304,18 @@ struct MenuPanel: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
+                if let age {
+                    Text(age)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .layoutPriority(1)
+                }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 9)
+            .lineLimit(1)
             .frame(height: 28)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay {
@@ -293,12 +325,13 @@ struct MenuPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel([title, summary].compactMap { $0 }.joined(separator: ": "))
+        .accessibilityLabel([title, summary, age].compactMap { $0 }.joined(separator: ": "))
     }
 
     @ViewBuilder
-    private var diagnosticVerdictRow: some View {
-        if let verdict = model.diagnosticVerdict {
+    private var priorityStrip: some View {
+        if let verdict = DiagnosticVerdictEngine.menuPriority(snapshot: model.snapshot, ssd: model.ssd,
+                                                               diagnostic: model.diagnosticVerdict) {
             Button {
                 NSApp.activate(ignoringOtherApps: true)
                 switch verdict.destination {
@@ -306,8 +339,10 @@ struct MenuPanel: View {
                     onOpenDashboard(.memory, nil)
                 case .cpu:
                     onOpenDashboard(.cpu, nil)
+                case .disk:
+                    onOpenDashboard(.disk, nil)
                 case .hardwareDisplays:
-                    onOpenDashboard(.hardware, .displays)
+                    onOpenDashboard(.hardware, verdict.displayID.map(HardwareFocusArea.display) ?? .displays)
                 case .hardwarePeripherals:
                     onOpenDashboard(.hardware, .peripherals)
                 }
@@ -349,6 +384,14 @@ struct MenuPanel: View {
 
     private func verdictText(_ verdict: DiagnosticVerdict) -> String {
         switch verdict.kind {
+        case .criticalMemory:
+            let leader = model.snapshot.processes.max { $0.residentBytes < $1.residentBytes }
+            return leader.map { tr("Память критична · лидер: %@ (%@)", tr($0.displayName), MetricFormat.shortBytes($0.residentBytes)) }
+                ?? tr("Критическое давление памяти macOS")
+        case .highThermal:
+            return tr("Высокая тепловая нагрузка")
+        case .lowDiskSpace(let freeBytes):
+            return tr("Свободно на SSD всего %@", MetricFormat.shortBytes(freeBytes))
         case let .highMemoryPressure(minutes, critical):
             return critical
                 ? tr("Критическое давление памяти уже %@ мин", String(minutes))
@@ -370,7 +413,7 @@ struct MenuPanel: View {
             cells.append(("GPU", MetricFormat.percent(gpu), .primary))
         }
         cells.append((tr("Сеть ↓"), model.snapshot.availability.network ? MetricFormat.compactRate(model.snapshot.network.downloadBytesPerSecond) : "—", .primary))
-        cells.append((tr("Диск"), MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond + model.snapshot.disk.uploadBytesPerSecond), .primary))
+        cells.append((tr("Диск"), model.snapshot.availability.disk ? MetricFormat.compactRate(model.snapshot.disk.downloadBytesPerSecond + model.snapshot.disk.uploadBytesPerSecond) : "—", .primary))
         cells.append((tr("Тепло"), MetricFormat.thermal(model.snapshot.thermalState), MetricFormat.thermalColor(model.snapshot.thermalState)))
 
         return HStack(spacing: 0) {
@@ -402,59 +445,6 @@ struct MenuPanel: View {
         .overlay {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-        }
-    }
-
-    @ViewBuilder
-    private var liveWarningBanner: some View {
-        if model.snapshot.memory.pressure == .critical {
-            let leader = model.snapshot.processes.max(by: { $0.residentBytes < $1.residentBytes })
-            warningStrip(
-                symbol: "exclamationmark.triangle.fill",
-                text: leader.map { tr("Память критична · лидер: %@ (%@)", tr($0.displayName), MetricFormat.shortBytes($0.residentBytes)) }
-                    ?? tr("Критическое давление памяти macOS"),
-                color: .red
-            )
-        } else if model.snapshot.thermalState == .serious || model.snapshot.thermalState == .critical {
-            warningStrip(
-                symbol: "flame.fill",
-                text: tr("Mac ограничивает частоты из-за нагрева"),
-                color: .orange
-            )
-        } else if let ssd = model.ssd, ssd.totalBytes > 0, ssd.freeBytes < SmartAlertTracker.lowDiskThresholdBytes {
-            warningStrip(
-                symbol: "internaldrive.trianglebadge.exclamationmark",
-                text: tr("Свободно на SSD всего %@", MetricFormat.shortBytes(ssd.freeBytes)),
-                color: .orange
-            )
-        }
-    }
-
-    private func warningStrip(symbol: String, text: String, color: Color) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: symbol)
-                .font(.system(size: 11))
-                .foregroundStyle(color)
-            Text(text)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(color.opacity(0.08))
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(alignment: .leading) {
-            UnevenRoundedRectangle(
-                topLeadingRadius: 6,
-                bottomLeadingRadius: 6,
-                bottomTrailingRadius: 0,
-                topTrailingRadius: 0,
-                style: .continuous
-            )
-            .fill(color)
-            .frame(width: 2.5)
         }
     }
 
@@ -809,7 +799,30 @@ struct CapacityBar: View {
     }
 }
 
+struct ProcessWatchStrip: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        if let state = model.processWatch {
+            let watching = if case .watching = state { true } else { false }
+            let action = watching ? tr("Отменить ожидание") : tr("Скрыть сообщение")
+            HStack(spacing: 8) {
+                Image(systemName: watching ? "hourglass" : "pawprint")
+                    .foregroundStyle(.secondary).accessibilityHidden(true)
+                Text(state.message).font(.callout).lineLimit(2).truncationMode(.middle)
+                    .accessibilityLabel(state.message)
+                Spacer(minLength: 4)
+                Button(action, systemImage: "xmark", action: model.clearProcessWatch)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    .frame(width: 24, height: 24).help(action)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 4)
+        }
+    }
+}
+
 struct ProcessActionMenuItems: View {
+    @EnvironmentObject private var model: AppModel
     let process: ProcessGroupSample
     var onCompleted: (() -> Void)? = nil
 
@@ -821,6 +834,13 @@ struct ProcessActionMenuItems: View {
         }
         Button(tr("Открыть Мониторинг системы")) {
             ProcessActions.openActivityMonitor()
+        }
+        if process.canTerminate, let pid = process.representativePID,
+           process.representativeStartSeconds != nil, process.representativeStartMicroseconds != nil {
+            Divider()
+            Button(tr("Сообщить, когда завершится") + " · PID \(pid)") {
+                model.watchUntilExit(process)
+            }
         }
         if process.canTerminate {
             Divider()

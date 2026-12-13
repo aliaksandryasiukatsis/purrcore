@@ -28,6 +28,8 @@ struct HardwareDashboard: View {
     @State private var haEntityID = ""
     @State private var haDisplayName = ""
     @State private var haToken = ""
+    @State private var haTokenEdited = false
+    @State private var haSaveError: String?
     @State private var haEnabled = false
 
     init(model: AppModel) {
@@ -35,7 +37,9 @@ struct HardwareDashboard: View {
         let hw = model.hardware
         let focus = model.requestedHardwareFocus
         var initial: HardwareSelection?
-        if focus == .ports,
+        if case let .display(id) = focus {
+            initial = .display(id)
+        } else if focus == .ports,
            let usbC = hw.ports.first(where: { $0.portKind == .usbC && $0.isConnected })
             ?? hw.ports.first(where: { $0.isConnected })
             ?? hw.ports.first
@@ -102,6 +106,10 @@ struct HardwareDashboard: View {
         let focus = model.requestedHardwareFocus
         model.requestedHardwareFocus = nil
 
+        if case let .display(id) = focus {
+            selection = .display(id)
+            return
+        }
         if focus == .peripherals {
             peripheralsExpanded = true
         } else if focus == .power {
@@ -139,7 +147,9 @@ struct HardwareDashboard: View {
         haBaseURL = model.haPowerConfig.baseURL
         haEntityID = model.haPowerConfig.entityID
         haDisplayName = model.haPowerConfig.displayName
-        haToken = HomeAssistantTokenStore.loadToken()
+        haToken = HomeAssistantTokenStore.loadToken(origin: haBaseURL)
+        haTokenEdited = false
+        haSaveError = nil
     }
 
     // MARK: - Left Column: Topology Map + Two Quiet Disclosure Rows
@@ -504,7 +514,7 @@ struct HardwareDashboard: View {
                                 .foregroundStyle(.orange)
                         }
                     } else {
-                        Text(tr("Порт не определён") + " · \(display.physicalWidth)×\(display.physicalHeight)")
+                        Text(tr("Порт не определён") + " · " + resolutionText(display.physicalWidth, display.physicalHeight))
                             .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -709,7 +719,9 @@ struct HardwareDashboard: View {
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         } else {
-                            Text(tr("%@ · %.1f Вт · пик 60 с: %.1f Вт · %@", plug.label, plug.watts, plug.peak60sWatts, relativeAgeString(since: plug.fetchedAt)))
+                            Text(tr("%@ · %@ Вт · пик 60 с: %@ Вт · %@", plug.label,
+                                    String(format: "%.1f", plug.watts), String(format: "%.1f", plug.peak60sWatts),
+                                    relativeAgeString(since: plug.fetchedAt)))
                                 .font(.caption.weight(.medium))
                                 .monospacedDigit()
                         }
@@ -730,7 +742,15 @@ struct HardwareDashboard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Toggle(tr("Читать датчик мощности из Home Assistant"), isOn: $haEnabled)
                         .controlSize(.small)
-                    TextField("http://homeassistant.local:8123", text: $haBaseURL)
+                    TextField("http://homeassistant.local:8123", text: Binding(get: { haBaseURL }, set: { value in
+                        // Clear synchronously, before a Save action can see the new URL and the old token.
+                        if HomeAssistantTokenStore.normalizedOrigin(value) != HomeAssistantTokenStore.normalizedOrigin(haBaseURL) {
+                            haToken = ""
+                            haTokenEdited = false
+                        }
+                        haSaveError = nil
+                        haBaseURL = value
+                    }))
                         .textFieldStyle(.roundedBorder)
                         .controlSize(.small)
                     HStack(spacing: 6) {
@@ -742,7 +762,11 @@ struct HardwareDashboard: View {
                             .controlSize(.small)
                     }
                     HStack(spacing: 6) {
-                        SecureField(tr("Токен HA (в Keychain)"), text: $haToken)
+                        SecureField(tr("Токен HA (в Keychain)"), text: Binding(get: { haToken }, set: { value in
+                            haToken = value
+                            haTokenEdited = true
+                            haSaveError = nil
+                        }))
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                         Button(tr("Сохранить")) {
@@ -752,11 +776,23 @@ struct HardwareDashboard: View {
                                 entityID: haEntityID,
                                 displayName: haDisplayName
                             )
-                            model.saveHomeAssistantPowerConfig(cfg, token: haToken)
-                            showHAConfig = false
+                            if (haEnabled || haTokenEdited) && HomeAssistantTokenStore.normalizedOrigin(haBaseURL) == nil {
+                                haSaveError = tr("Некорректный URL Home Assistant.")
+                            } else if model.saveHomeAssistantPowerConfig(cfg, token: haTokenEdited ? haToken : nil) {
+                                haTokenEdited = false
+                                haSaveError = nil
+                                showHAConfig = false
+                            } else {
+                                haSaveError = tr("Не удалось сохранить токен в Связке ключей.")
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                    }
+                    if let haSaveError {
+                        Text(haSaveError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
                     }
                 }
                 .padding(8)
@@ -785,7 +821,11 @@ struct HardwareDashboard: View {
             }
         case let .display(displayID):
             if let display = hardware.displays.first(where: { $0.id == displayID }) {
-                displayOnlyInspector(display)
+                if let portID = display.matchedPortID, let port = hardware.ports.first(where: { $0.id == portID }) {
+                    portInspector(port, linkedDisplay: display)
+                } else {
+                    displayOnlyInspector(display)
+                }
             } else {
                 emptyInspector
             }
@@ -814,10 +854,9 @@ struct HardwareDashboard: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            displayHeroMetrics(display)
+            displayHeadline(display)
             Divider()
             displayComparisonRows(display)
-            displayDiagnosisBanner(display)
             if !display.isBuiltIn {
                 Divider()
                 dockCheckBlock(for: display)
@@ -843,7 +882,7 @@ struct HardwareDashboard: View {
             }
 
             if let display = linkedDisplay {
-                displayHeroMetrics(display)
+                displayHeadline(display)
                 Divider()
                 displayComparisonRows(display)
                 displayDiagnosisBanner(display)
@@ -864,25 +903,26 @@ struct HardwareDashboard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Big 3-Metric Hero Line (No Tiles, Tabular Nums)
+    private func resolutionText(_ width: Int?, _ height: Int?) -> String {
+        guard let width, let height else { return tr("разрешение неизвестно") }
+        return "\(width)×\(height)"
+    }
 
-    private func displayHeroMetrics(_ display: DisplayInspection) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-            heroMetricCell(
-                value: "\(display.physicalWidth)×\(display.physicalHeight)",
-                label: tr("Разрешение")
-            )
-            heroSeparator
-            heroMetricCell(
-                value: display.activeHz.map(formatHz) ?? "—",
-                label: display.supportsVRR == true ? tr("Частота (VRR)") : tr("Сейчас")
-            )
-            heroSeparator
-            heroMetricCell(
-                value: display.linkSummary ?? "—",
-                label: tr("Видеолиния")
-            )
+    private func displayHeadline(_ display: DisplayInspection) -> some View {
+        let resolution = resolutionText(display.physicalWidth, display.physicalHeight)
+        let active = display.activeHz.map { tr("%@ сейчас", formatHz($0)) } ?? tr("частота неизвестна")
+        let evidence: String? = switch display.diagnosis {
+        case let .higherModeInMacOS(_, offered):
+            tr("macOS предлагает %@", formatHz(offered))
+        case let .edidExceedsMacOS(declared, _):
+            tr("для этого режима заявлено %@", formatHz(declared))
+        case .optimal, .unknown:
+            nil
         }
+        return Text([resolution, active, evidence].compactMap { $0 }.joined(separator: " · "))
+            .font(.callout.weight(.medium))
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func portHeroMetrics(_ port: USBCPortInspection) -> some View {
@@ -931,7 +971,7 @@ struct HardwareDashboard: View {
         VStack(spacing: 6) {
             kvRow(tr("Заявлено (EDID)"), display.edidMaxHz.map(formatHz) ?? tr("недоступно"))
             kvRow(tr("Доступно в macOS"), display.macOSMaxOfferedHz.map(formatHz) ?? tr("недоступно"))
-            kvRow(tr("Выбрано сейчас"), display.activeHz.map(formatHz) ?? tr("недоступно"))
+            kvRow(tr("Видеолиния"), display.linkSummary ?? tr("недоступно"))
             if let hdr = display.supportsHDR {
                 kvRow("HDR", hdr ? tr("поддерживается") : tr("нет"))
             }
@@ -1000,6 +1040,7 @@ struct HardwareDashboard: View {
                         model.saveDockBaseline(for: display)
                     }
                     .controlSize(.small)
+                    .disabled(!display.canIdentifyForDockCheck)
                 } else {
                     Button(tr("Сбросить A")) {
                         model.clearDockBaseline()
@@ -1008,7 +1049,12 @@ struct HardwareDashboard: View {
                 }
             }
 
-            if let baseline = model.dockBaseline {
+            if !display.canIdentifyForDockCheck {
+                Text(tr("Не удалось однозначно определить монитор. Сравнение недоступно."))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let baseline = model.dockBaseline {
                 let currentSnap = DockComparisonSnapshot(from: display)
                 let diff = DockComparisonResult.compare(
                     baseline: baseline,
@@ -1016,8 +1062,8 @@ struct HardwareDashboard: View {
                     cableAlsoChanged: dockCableChanged
                 )
                 VStack(alignment: .leading, spacing: 5) {
-                    kvRow(tr("Снимок A"), "\(baseline.physicalWidth)×\(baseline.physicalHeight) · \(baseline.macOSMaxOfferedHz.map(formatHz) ?? "—")")
-                    kvRow(tr("Сейчас (B)"), "\(currentSnap.physicalWidth)×\(currentSnap.physicalHeight) · \(currentSnap.macOSMaxOfferedHz.map(formatHz) ?? "—")")
+                    kvRow(tr("Снимок A"), "\(resolutionText(baseline.physicalWidth, baseline.physicalHeight)) · \(baseline.macOSMaxOfferedHz.map(formatHz) ?? "—")")
+                    kvRow(tr("Сейчас (B)"), "\(resolutionText(currentSnap.physicalWidth, currentSnap.physicalHeight)) · \(currentSnap.macOSMaxOfferedHz.map(formatHz) ?? "—")")
                     Toggle(tr("Кабель тоже менялся"), isOn: $dockCableChanged)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
@@ -1215,7 +1261,7 @@ struct HardwareDashboard: View {
 
     private func secondaryBranchLabel(for port: USBCPortInspection, linkedDisplay: DisplayInspection?) -> String? {
         if let display = linkedDisplay {
-            var parts = ["\(display.physicalWidth)×\(display.physicalHeight)"]
+            var parts = [resolutionText(display.physicalWidth, display.physicalHeight)]
             if let hz = display.activeHz { parts.append(formatHz(hz)) }
             if let link = display.linkSummary { parts.append(link) }
             return parts.joined(separator: " · ")
@@ -1228,7 +1274,7 @@ struct HardwareDashboard: View {
     }
 
     private func displayBranchWarning(_ display: DisplayInspection?) -> String? {
-        guard let display else { return nil }
+        guard let display, display.matchedPortID != nil else { return nil }
         switch display.diagnosis {
         case let .higherModeInMacOS(currentHz, offeredHz):
             return tr("%@ · доступно %@", formatHz(currentHz), formatHz(offeredHz))
@@ -1285,6 +1331,10 @@ struct HardwareDashboard: View {
             return tr("В снимке A было доступно %@, сейчас — %@.", formatHz(beforeHz), formatHz(afterHz))
         case .identical:
             return tr("Максимальная частота на этом разрешении не изменилась. Переподключи монитор напрямую и нажми «Обновить».")
+        case .insufficientEvidence:
+            return tr("Недостаточно данных о мониторе или частоте. Запомни подключение A заново.")
+        case .mismatchWarning(reason: "display"):
+            return tr("Мониторы не совпадают. Запомни подключение A заново на том же мониторе.")
         case .mismatchWarning:
             return tr("Сравниваются разные разрешения — для честной проверки выстави одинаковое разрешение, HDR и VRR.")
         }

@@ -6,18 +6,25 @@ enum ServiceProcessMetrics {
         NetworkServicesInspector.matchesIdentity(expected)
     }
 
+    struct Sample: Sendable {
+        var memoryBytes: UInt64?
+        var cpuTimeSeconds: Double?
+        var establishedConnections: Int?
+        var bound: Set<ServiceSocketKey> = []
+    }
+
     /// Measures the whole process, not the selected listener. No external commands.
-    static func fast(_ expected: ServiceProcess, cancelled: () -> Bool)
-        -> (memoryBytes: UInt64?, cpuTimeSeconds: Double?, establishedConnections: Int?) {
-        guard !cancelled(), let pid = expected.pid, matchesIdentity(expected) else { return (nil, nil, nil) }
+    static func fast(_ expected: ServiceProcess, cancelled: () -> Bool) -> Sample {
+        guard !cancelled(), let pid = expected.pid, matchesIdentity(expected) else { return Sample() }
         var usage = rusage_info_v4()
         let status = withUnsafeMutablePointer(to: &usage) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
                 proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
             }
         }
-        let connections = established(pid, cancelled: cancelled)
-        guard !cancelled(), matchesIdentity(expected) else { return (nil, nil, nil) }
+        var bound = Set<ServiceSocketKey>()
+        let connections = established(pid, verifyBindings: expected.cwdSuffix != nil, bound: &bound, cancelled: cancelled)
+        guard !cancelled(), matchesIdentity(expected) else { return Sample() }
         let cpuSeconds: Double?
         if status == 0 {
             let (ticks, overflow) = usage.ri_user_time.addingReportingOverflow(usage.ri_system_time)
@@ -25,7 +32,8 @@ enum ServiceProcessMetrics {
         } else {
             cpuSeconds = nil
         }
-        return (status == 0 ? usage.ri_phys_footprint : nil, cpuSeconds, connections)
+        return Sample(memoryBytes: status == 0 ? usage.ri_phys_footprint : nil, cpuTimeSeconds: cpuSeconds,
+                      establishedConnections: connections, bound: bound)
     }
 
     private static let timebase: mach_timebase_info_data_t = {
@@ -39,7 +47,8 @@ enum ServiceProcessMetrics {
         return Double(ticks) * (Double(timebase.numer) / Double(timebase.denom)) / 1_000_000_000.0
     }
 
-    private static func established(_ pid: Int32, cancelled: () -> Bool) -> Int? {
+    private static func established(_ pid: Int32, verifyBindings: Bool, bound: inout Set<ServiceSocketKey>,
+                                    cancelled: () -> Bool) -> Int? {
         let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard needed > 0 else { return nil }
         let stride = MemoryLayout<proc_fdinfo>.stride
@@ -54,6 +63,10 @@ enum ServiceProcessMetrics {
             guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size else {
                 if errno == EBADF || errno == ENOENT { continue } // closed since the list was read
                 return nil
+            }
+            // Reuse the existing FD pass; netstat's last-accessor PID alone cannot prove ownership.
+            if verifyBindings, let row = NetworkServicesInspector.nativeSocket(info.psi, tcp: true, udp: true) {
+                bound.insert(row.socketKey)
             }
             guard info.psi.soi_kind == SOCKINFO_TCP, info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED else { continue }
             let key = info.psi.soi_so != 0 ? info.psi.soi_so : info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_gencnt

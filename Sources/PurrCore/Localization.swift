@@ -76,7 +76,7 @@ enum Localization {
     }
 }
 
-func tr(_ key: String, _ arguments: CVarArg...) -> String {
+func tr(_ key: String, _ arguments: String...) -> String {
     let value = Localization.activeBundle.localizedString(forKey: key, value: key, table: nil)
     guard !arguments.isEmpty else { return value }
     // Display formats use %@ only; a literal percent must survive formatting.

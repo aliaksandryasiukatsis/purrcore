@@ -321,11 +321,13 @@ public enum SSDHealthNVMeDecoder {
 
 public enum SSDHealthReaderError: LocalizedError, Sendable {
     case commandFailed(String)
+    case diskutilTimeout
     case physicalSystemDiskNotFound
 
     public var errorDescription: String? {
         switch self {
         case .commandFailed(let message): message
+        case .diskutilTimeout: "diskutil timed out"
         case .physicalSystemDiskNotFound: "Не удалось определить физический системный диск."
         }
     }
@@ -335,12 +337,11 @@ public struct SSDHealthReader: Sendable {
     public init() {}
 
     public func read() throws -> SSDHealthSnapshot {
-        let runner = DiskutilRunner()
-        let rootInfo = try runner.info(for: "/")
+        let rootInfo = try DiskutilRunner.info(for: "/")
         guard let diskIdentifier = SSDHealthFallbackParser.physicalDiskIdentifier(from: rootInfo) else {
             throw SSDHealthReaderError.physicalSystemDiskNotFound
         }
-        let diskInfoOutput = try runner.info(for: "/dev/\(diskIdentifier)")
+        let diskInfoOutput = try DiskutilRunner.info(for: "/dev/\(diskIdentifier)")
         let diskInfo = SSDHealthFallbackParser.parse(diskInfoOutput)
 
         return snapshot(deviceIdentifier: diskIdentifier, diskInfo: diskInfo)
@@ -384,37 +385,22 @@ public struct SSDHealthReader: Sendable {
 
 }
 
-private struct DiskutilRunner: Sendable {
-    func info(for path: String) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = ["info", path]
-        let output = Pipe()
-        let error = Pipe()
-        process.standardOutput = output
-        process.standardError = error
-
+enum DiskutilRunner {
+    static func run(_ arguments: [String], executable: String = "/usr/sbin/diskutil", timeout: TimeInterval = 8) throws -> Data {
         do {
-            try process.run()
-        } catch {
-            throw SSDHealthReaderError.commandFailed(error.localizedDescription)
+            let result = try BoundedSubprocess().capture(executable, arguments, timeout: timeout)
+            guard result.status == 0 else {
+                let reason = String(decoding: result.stderr, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                throw SSDHealthReaderError.commandFailed(reason.isEmpty ? "diskutil failed" : reason)
+            }
+            return result.stdout
+        } catch BoundedSubprocess.Failure.timeout {
+            throw SSDHealthReaderError.diskutilTimeout
         }
-        // Drain stderr concurrently while reading stdout before waiting to avoid pipe deadlocks.
-        let group = DispatchGroup()
-        var errorData = Data()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errorData = error.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        group.wait()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let message = String(data: errorData, encoding: .utf8) ?? "diskutil завершился с ошибкой"
-            throw SSDHealthReaderError.commandFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    static func info(for path: String) throws -> String {
+        String(decoding: try run(["info", path]), as: UTF8.self)
     }
 }
 

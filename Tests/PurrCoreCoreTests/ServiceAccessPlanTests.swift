@@ -15,6 +15,83 @@ final class ServiceAccessPlanTests: XCTestCase {
         ServiceTunnel(process: .init(pid: 90, reportedName: "agent"), routes: routes)
     }
 
+    func testLocalhostSplitOwnersProbeOnlyTheSelectedSocket() async {
+        let route = ServiceRoute(kind: .sshRemote, target: endpoint("localhost"))
+        var rows = [row("127.0.0.1", .loopback), row("::1", .loopback)]
+        rows[0].process.pid = 80
+        rows[1].process.pid = 81
+        XCTAssertTrue(NetworkServicesCollector.attach([tunnel([route])], to: &rows, localIPs: []).isEmpty)
+        for listener in rows {
+            XCTAssertEqual(listener.routes.first?.target, route.target)
+            XCTAssertEqual(listener.routes.first?.matchedLocalEndpoint, listener.endpoint)
+            XCTAssertEqual(listener.routes.first?.ambiguousLocalTarget, true)
+            let plan = ServiceAccessPlan.listener(listener)
+            var checked: [ServiceEndpoint] = []
+            _ = await plan.run(https: { _ in XCTFail(); return .failed },
+                               tcp: { checked.append($0); return .connected(1) })
+            XCTAssertEqual(checked, [listener.endpoint])
+        }
+    }
+
+    func testBrowserCannotBypassSplitSharedOrUnspecifiedSocketOwnership() throws {
+        for (host, listeners) in [
+            ("localhost", [row("127.0.0.1", .loopback), row("::1", .loopback)]),
+            ("localhost", [row("0.0.0.0", .all(.ipv4)), row("::", .all(.ipv6))]),
+            ("127.0.0.1", [row("127.0.0.1", .loopback), row("0.0.0.0", .all(.ipv4))]),
+            ("0.0.0.0", [row("0.0.0.0", .all(.ipv4))]),
+            ("::", [row("::", .all(.ipv6))])
+        ] {
+            var rows = listeners
+            for i in rows.indices { rows[i].process.pid = Int32(80 + i) }
+            let target = endpoint(host)
+            let url = try XCTUnwrap(URL(string: "http://" + target.address))
+            let route = ServiceRoute(kind: .serve, target: target, browserURL: url)
+            XCTAssertTrue(NetworkServicesCollector.attach([tunnel([route])], to: &rows, localIPs: []).isEmpty)
+            XCTAssertTrue(rows.allSatisfy { !$0.routes.isEmpty && $0.routes.allSatisfy { $0.browserURL == nil } }, host)
+        }
+        var rows = [row("127.0.0.1", .loopback)]
+        let url = try XCTUnwrap(URL(string: "http://127.0.0.1:443"))
+        let route = ServiceRoute(kind: .serve, target: rows[0].endpoint, browserURL: url)
+        _ = NetworkServicesCollector.attach([tunnel([route])], to: &rows, localIPs: [])
+        XCTAssertEqual(rows[0].routes.first?.browserURL, url)
+    }
+
+    func testSharedEndpointCannotProveWhichListenerResponded() {
+        for host in ["localhost", "127.0.0.1"] {
+            let route = ServiceRoute(kind: .sshRemote, target: endpoint(host))
+            for other in [row("127.0.0.1", .loopback), row("0.0.0.0", .all(.ipv4))] {
+                var rows = [row("127.0.0.1", .loopback), other]
+                rows[0].process.pid = 80
+                rows[1].process.pid = 81
+                XCTAssertTrue(NetworkServicesCollector.attach([tunnel([route])], to: &rows, localIPs: []).isEmpty)
+                for listener in rows {
+                    XCTAssertEqual(listener.routes.first?.ambiguousLocalTarget, true)
+                    XCTAssertEqual(ServiceAccessPlan.listener(listener), .unavailable)
+                }
+            }
+        }
+    }
+
+    func testSingleDualStackListenerIsNotMultipleOwners() {
+        var rows = [row("::", .all(.dual))]
+        let route = ServiceRoute(kind: .sshRemote, target: endpoint("localhost"))
+        XCTAssertTrue(NetworkServicesCollector.attach([tunnel([route])], to: &rows, localIPs: []).isEmpty)
+        XCTAssertFalse(rows[0].routes.contains(where: \.ambiguousLocalTarget))
+        XCTAssertEqual(ServiceAccessPlan.listener(rows[0]), .targets([endpoint("127.0.0.1"), endpoint("::1")]))
+    }
+
+    func testLocalhostNeedsEvidenceAndRespectsIPv6WildcardAndDistinctFrontends() {
+        let routes = [443, 8443].map { ServiceRoute(kind: .serve, frontendPort: $0, target: endpoint("localhost")) }
+        XCTAssertEqual(ServiceAccessPlan.tunnel(tunnel(routes)), .unavailable)
+        for listener in [row("::1", .loopback), row("::", .all(.ipv6))] {
+            var rows = [listener]
+            XCTAssertTrue(NetworkServicesCollector.attach([tunnel(routes + routes)], to: &rows, localIPs: []).isEmpty)
+            XCTAssertEqual(rows[0].routes.map(\.frontendPort), [443, 8443])
+            XCTAssertEqual(rows[0].routes.first?.ambiguousLocalTarget, false)
+            XCTAssertEqual(ServiceAccessPlan.listener(rows[0]), .targets([endpoint("::1")]))
+        }
+    }
+
     func testConfiguredHTTPSFrontendsWinAndOnlyOneHTTPSRequestIsScheduledOnClick() async throws {
         let privateURL = try XCTUnwrap(ServiceRoute.httpsProbeURL(host: "identity.private.ts.net"))
         let publicURL = try XCTUnwrap(ServiceRoute.httpsProbeURL(host: "edge.example.org"))

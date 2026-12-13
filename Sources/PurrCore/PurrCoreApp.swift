@@ -374,16 +374,19 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
             window.orderOut(nil)
         }
 
+        let menuPanelView = MenuPanel(
+            model: model,
+            updater: updater,
+            onOpenDashboard: { _, _ in },
+            onOpenSSDHealth: {},
+            onOpenSettings: {},
+            onQuit: {}
+        )
+        let menuSizer = NSHostingView(rootView: menuPanelView.frame(width: 404))
+        let menuHeight = max(548, ceil(menuSizer.fittingSize.height))
         snapshot(
-            MenuPanel(
-                model: model,
-                updater: updater,
-                onOpenDashboard: { _, _ in },
-                onOpenSSDHealth: {},
-                onOpenSettings: {},
-                onQuit: {}
-            ),
-            size: NSSize(width: 404, height: 548),
+            menuPanelView,
+            size: NSSize(width: 404, height: menuHeight),
             to: "menu-panel.png"
         )
 
@@ -658,6 +661,23 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             }
             .store(in: &subscriptions)
 
+        model.$processWatch
+            .sink { [weak self] state in
+                guard let self, let button = statusItem.button else { return }
+                button.toolTip = state?.message ?? "PurrCore"
+                catLayer.removeAnimation(forKey: "exitNod")
+                guard let state, case .exited = state else { return }
+                let announcement = state.message
+                NSAccessibility.post(element: button, notification: .announcementRequested,
+                    userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+                guard cachedAnimationEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                let nod = CAKeyframeAnimation(keyPath: "transform.rotation")
+                nod.values = [0, -0.12, 0]
+                nod.duration = 0.45
+                catLayer.add(nod, forKey: "exitNod")
+            }
+            .store(in: &subscriptions)
+
         model.$isPetResting
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -694,6 +714,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
+                self.catLayer.removeAnimation(forKey: "exitNod")
                 self.animationSpeed = nil
                 self.refreshAnimation(cpuPercent: self.model.snapshot.cpuPercent)
             }
@@ -990,6 +1011,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             refreshTitle(snapshot: model.snapshot)
         }
         if animationChanged {
+            if !currentAnimation { catLayer.removeAnimation(forKey: "exitNod") }
             animationSpeed = nil
             refreshAnimation(cpuPercent: model.snapshot.cpuPercent)
         }

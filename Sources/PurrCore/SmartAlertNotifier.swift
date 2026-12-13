@@ -10,9 +10,27 @@ enum SmartAlertNotifier {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
-    static func requestAuthorizationIfNeeded() {
-        guard canUseUserNotifications else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    @discardableResult
+    static func requestAuthorizationIfNeeded() -> Task<Bool, Never>? {
+        guard canUseUserNotifications else { return nil }
+        return Task {
+            (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) == true
+        }
+    }
+
+    static func postProcessExit(name: String, pid: Int32, authorization: Task<Bool, Never>?) {
+        guard canUseUserNotifications, let authorization else { return }
+        Task {
+            // A fast child can exit while the first permission prompt is still open.
+            guard await authorization.value else { return }
+            let content = UNMutableNotificationContent()
+            content.title = tr("Процесс завершился")
+            content.body = "\(name) · PID \(pid)"
+            let request = UNNotificationRequest(identifier: "purrcore.exit.\(UUID().uuidString)",
+                                                content: content, trigger: nil)
+            // The in-app exit acknowledgement remains available if delivery fails.
+            try? await UNUserNotificationCenter.current().add(request)
+        }
     }
 
     static func post(_ event: SmartAlertEvent) {

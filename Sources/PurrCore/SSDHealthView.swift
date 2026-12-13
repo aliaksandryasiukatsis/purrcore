@@ -313,7 +313,9 @@ struct SSDHealthView: View {
                 Divider()
                 metricRow(tr("Режим носителя"), disk.isWritable.map { $0 ? tr("Чтение и запись") : tr("Только чтение") })
                 Divider()
-                metricRow(tr("Подключённые тома"), tr("%@ из %@", String(describing: disk.volumes.filter { $0.mountPoint != nil }.count), String(describing: disk.volumes.count)))
+                metricRow(tr("Подключённые тома"), disk.hasCompleteMountInventory == true
+                    ? tr("%@ из %@", String(disk.volumes.filter { $0.mountPoint != nil }.count), String(disk.volumes.count))
+                    : tr("Нет полных данных о томах"))
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if disk.usbLinkMbps != nil {
@@ -389,7 +391,9 @@ struct SSDHealthView: View {
                 ForEach(disk.volumes) { volume in
                     Divider()
                     VStack(alignment: .leading, spacing: 2) {
-                        metricRow(volume.name, volume.mountPoint == nil ? tr("Не смонтирован") : volume.isWritable.map { $0 ? tr("Чтение и запись") : tr("Только чтение") })
+                        metricRow(volume.name, volume.mountPoint == nil
+                            ? (disk.hasCompleteMountInventory == true ? tr("Не смонтирован") : nil)
+                            : volume.isWritable.map { $0 ? tr("Чтение и запись") : tr("Только чтение") })
                         if let path = volume.mountPoint {
                             Text(path)
                                 .font(.caption2)
@@ -398,6 +402,9 @@ struct SSDHealthView: View {
                         }
                     }
                 }
+                Divider()
+                VolumeHoldersRow(disk: disk)
+                    .id(disk.id)
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
                     if let storage = disk.storage, storage.usedFraction >= 0.9 {
@@ -530,5 +537,54 @@ struct SSDHealthView: View {
         let formatted = "\(value.formatted(.number.precision(.fractionLength(0))))\(suffix)"
         guard let threshold else { return formatted }
         return "\(formatted) / \(threshold.formatted(.number.precision(.fractionLength(0))))\(suffix)"
+    }
+}
+
+private struct VolumeHoldersRow: View {
+    let disk: ExternalSSDHealthReport
+    @State private var query: Task<Void, Never>?
+    @State private var result: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button(tr("Кто держит диск?")) {
+                    result = nil
+                    query = Task {
+                        let owners = await Task.detached(priority: .userInitiated) { [disk] in
+                            ExternalVolumeHolders.inspect(disk)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        query = nil
+                        if let owners {
+                            var labels = owners.names.map { tr($0) }.sorted()
+                            if owners.hasUnresolvedOwners { labels.append(tr("Есть неопознанные процессы")) }
+                            result = labels.isEmpty ? tr("Открытых ссылок у ваших процессов не найдено.") : labels.joined(separator: ", ")
+                        } else {
+                            result = tr("Не удалось проверить тома. Обновите список дисков.")
+                        }
+                    }
+                }
+                .controlSize(.small)
+                .disabled(query != nil)
+                if query != nil { ProgressView().controlSize(.mini).accessibilityLabel(tr("Проверяю тома")) }
+            }
+            if let result {
+                Text(result).font(.callout).textSelection(.enabled)
+                Text(tr("Видны только ваши процессы на момент проверки. Системные процессы, другие пользователи и кэши macOS тоже могут мешать извлечению."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
+        .onDisappear { clear() }
+        .onChange(of: disk.volumes) { _, _ in clear() }
+        .onChange(of: disk.hasCompleteMountInventory) { _, _ in clear() }
+    }
+
+    private func clear() {
+        query?.cancel()
+        query = nil
+        result = nil
     }
 }

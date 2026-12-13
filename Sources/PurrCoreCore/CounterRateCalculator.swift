@@ -12,6 +12,15 @@ public struct CounterRateCalculator: Sendable {
         uploadTotal: UInt64,
         timestamp: TimeInterval
     ) -> ThroughputSnapshot {
+        update(totals: (downloadTotal, uploadTotal), timestamp: timestamp) ?? .zero
+    }
+
+    /// A failed read is not a measurement of zero. The next success primes a new interval.
+    mutating func update(totals: (read: UInt64, write: UInt64)?, timestamp: TimeInterval) -> ThroughputSnapshot? {
+        guard let (downloadTotal, uploadTotal) = totals, timestamp.isFinite else {
+            self = Self()
+            return nil
+        }
         defer {
             previousDownload = downloadTotal
             previousUpload = uploadTotal
@@ -26,7 +35,7 @@ public struct CounterRateCalculator: Sendable {
             downloadTotal >= previousDownload,
             uploadTotal >= previousUpload
         else {
-            return .zero
+            return nil
         }
 
         let duration = timestamp - previousTimestamp

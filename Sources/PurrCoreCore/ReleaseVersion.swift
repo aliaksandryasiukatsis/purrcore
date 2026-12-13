@@ -107,6 +107,7 @@ public struct CommitBuildManifest: Codable, Equatable, Sendable {
     public let assetName: String
     public let assetURL: String
     public let sha256: String
+    public let architecture: String?
 
     enum CodingKeys: String, CodingKey {
         case repo
@@ -118,7 +119,7 @@ public struct CommitBuildManifest: Codable, Equatable, Sendable {
         case publishedAt = "published_at"
         case assetName = "asset_name"
         case assetURL = "asset_url"
-        case sha256
+        case sha256, architecture
     }
 
     public init(
@@ -131,7 +132,8 @@ public struct CommitBuildManifest: Codable, Equatable, Sendable {
         publishedAt: String,
         assetName: String,
         assetURL: String,
-        sha256: String
+        sha256: String,
+        architecture: String? = nil
     ) {
         self.repo = repo
         self.branch = branch
@@ -143,6 +145,7 @@ public struct CommitBuildManifest: Codable, Equatable, Sendable {
         self.assetName = assetName
         self.assetURL = assetURL
         self.sha256 = sha256
+        self.architecture = architecture
     }
 }
 
@@ -152,8 +155,12 @@ public struct CommitUpdateCandidate: Equatable, Sendable {
     public let version: String
     public let commitTitle: String
     public let downloadURL: URL
-    public let expectedSHA256: String?
+    public let expectedSHA256: String
     public let commitURL: URL
+
+    public func matchesTargetCommit(_ raw: String?) -> Bool {
+        CommitUpdateEvaluator.normalizeSHA(raw) == targetSHA
+    }
 
     public init(
         targetSHA: String,
@@ -161,7 +168,7 @@ public struct CommitUpdateCandidate: Equatable, Sendable {
         version: String,
         commitTitle: String,
         downloadURL: URL,
-        expectedSHA256: String?,
+        expectedSHA256: String,
         commitURL: URL
     ) {
         self.targetSHA = targetSHA
@@ -177,14 +184,19 @@ public struct CommitUpdateCandidate: Equatable, Sendable {
 public enum CommitUpdateResolution: Equatable, Sendable {
     case upToDate(sha: String)
     case buildInProgress(headSHA: String)
+    case noBuildForHead(headSHA: String)
+    case unsupportedArchitecture
+    case rejectedManifest
+    case localCommitUnknown
+    case headUnavailable
     case updateAvailable(CommitUpdateCandidate)
 }
 
 public enum CommitUpdateEvaluator {
     public static func normalizeSHA(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              trimmed.count >= 7,
-              trimmed.allSatisfy({ $0.isHexDigit })
+              (7...40).contains(trimmed.utf8.count),
+              trimmed.allSatisfy({ $0.isASCII && $0.isHexDigit })
         else {
             return nil
         }
@@ -219,54 +231,54 @@ public enum CommitUpdateEvaluator {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    #if arch(arm64)
+    public static let hostArchitecture = "arm64"
+    #else
+    public static let hostArchitecture = "x86_64"
+    #endif
+
     public static func resolve(
         localSHA: String?,
         headCommit: GitHubCommitHeadPayload?,
         manifest: CommitBuildManifest?,
-        repository: String
+        repository: String,
+        architecture: String = hostArchitecture
     ) -> CommitUpdateResolution {
-        let normalizedLocal = normalizeSHA(localSHA)
-        let normalizedHead = normalizeSHA(headCommit?.sha)
+        guard let head = normalizeSHA(headCommit?.sha) else { return .headUnavailable }
+        guard let local = normalizeSHA(localSHA) else { return .localCommitUnknown }
+        if isSameCommit(local, head) { return .upToDate(sha: head) }
+        guard let manifest else { return .noBuildForHead(headSHA: head) }
 
-        if let normalizedLocal, let normalizedHead, isSameCommit(normalizedLocal, normalizedHead) {
-            return .upToDate(sha: normalizedHead)
+        // Older manifests identify the architecture only in the asset name.
+        let asset = manifest.assetName
+        guard manifest.repo == repository, manifest.branch == "main",
+              let publishedArch = ["arm64", "x86_64"].first(where: { asset == "PurrCore-macos-\($0).zip" }),
+              manifest.architecture == nil || manifest.architecture == publishedArch,
+              manifest.assetURL == "https://github.com/\(repository)/releases/download/latest-main/\(asset)",
+              let url = URL(string: manifest.assetURL), isTrustedGitHubURL(url),
+              let sha = normalizeSHA(manifest.sha),
+              let digest = validSHA256(manifest.sha256)
+        else { return .rejectedManifest }
+
+        guard publishedArch == architecture else { return .unsupportedArchitecture }
+        guard sha == head else {
+            return isSameCommit(local, sha) ? .buildInProgress(headSHA: head) : .noBuildForHead(headSHA: head)
         }
+        return .updateAvailable(CommitUpdateCandidate(
+            targetSHA: head,
+            shortSHA: shortSHA(head),
+            version: manifest.version,
+            commitTitle: manifest.commitTitle.isEmpty ? (headCommit?.firstLineMessage ?? "") : manifest.commitTitle,
+            downloadURL: url,
+            expectedSHA256: digest,
+            commitURL: URL(string: "https://github.com/\(repository)/commit/\(head)") ?? url
+        ))
+    }
 
-        if let manifest,
-           let manifestSHA = normalizeSHA(manifest.sha),
-           let downloadURL = URL(string: manifest.assetURL),
-           isTrustedGitHubURL(downloadURL)
-        {
-            if let normalizedLocal, isSameCommit(normalizedLocal, manifestSHA) {
-                if let normalizedHead, !isSameCommit(normalizedHead, manifestSHA) {
-                    return .buildInProgress(headSHA: normalizedHead)
-                }
-                return .upToDate(sha: manifestSHA)
-            }
-
-            let commitURL = URL(string: "https://github.com/\(repository)/commit/\(manifestSHA)")
-                ?? downloadURL
-            let cleanSHA256 = normalizeSHA(manifest.sha256)
-            let title = manifest.commitTitle.isEmpty
-                ? (headCommit?.firstLineMessage ?? "")
-                : manifest.commitTitle
-            return .updateAvailable(
-                CommitUpdateCandidate(
-                    targetSHA: manifestSHA,
-                    shortSHA: shortSHA(manifestSHA),
-                    version: manifest.version,
-                    commitTitle: title,
-                    downloadURL: downloadURL,
-                    expectedSHA256: cleanSHA256?.count == 64 ? cleanSHA256 : nil,
-                    commitURL: commitURL
-                )
-            )
+    public static func validSHA256(_ raw: String) -> String? {
+        guard raw.utf8.count == 64, raw.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return nil
         }
-
-        if let normalizedHead {
-            return .buildInProgress(headSHA: normalizedHead)
-        }
-
-        return .upToDate(sha: normalizedLocal ?? "unknown")
+        return raw
     }
 }

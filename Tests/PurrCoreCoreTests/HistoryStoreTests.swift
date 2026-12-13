@@ -4,8 +4,130 @@ import XCTest
 @testable import PurrCoreCore
 
 final class HistoryStoreTests: XCTestCase {
+    func testTaskAndChartAveragesUseIndependentValidSamplesIncludingRealZero() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let start = Date(timeIntervalSince1970: 2_000_000_000)
+        let end = start.addingTimeInterval(2)
+        try await store.addSystemSample(.fixture(at: start, cpu: 60, memory: 0, pressure: .critical,
+            download: 20, upload: 50, diskRead: 0, diskWrite: 0, availability: .init(memory: false, disk: false)))
+        try await store.addSystemSample(.fixture(at: start.addingTimeInterval(1), cpu: 0, memory: 600, swap: 20,
+            download: 0, upload: 0, diskRead: 4, diskWrite: 8, availability: .init(cpu: false, network: false)))
+        try await store.addSystemSample(.fixture(at: end, cpu: 0, memory: 400, swap: 0, download: 0, upload: 10,
+            diskRead: 0, diskWrite: 0))
+        let summary = try await store.loadTaskSummary(since: start, until: end)
+        XCTAssertEqual(summary.samples, 3)
+        XCTAssertEqual(summary.cpuPercent, .init(avg: 30, max: 60))
+        XCTAssertEqual(summary.memoryUsedBytes, .init(avg: 500, max: 600))
+        XCTAssertEqual(summary.swapUsedBytes, .init(avg: 10, max: 20))
+        XCTAssertEqual(summary.networkDownloadBps, .init(avg: 10, max: 20))
+        XCTAssertEqual(summary.networkUploadBps, .init(avg: 30, max: 50))
+        XCTAssertEqual(summary.diskReadBps, .init(avg: 2, max: 4))
+        XCTAssertEqual(summary.diskWriteBps, .init(avg: 4, max: 8))
+        let bucket = try await store.loadSystemHistory(since: start, until: end, maxPoints: 1)
+        XCTAssertEqual(bucket.first?.cpuPercent, 30)
+        XCTAssertEqual(bucket.first?.memoryUsedBytes, 500)
+        XCTAssertEqual(bucket.first?.memoryPressure, .normal)
+        XCTAssertEqual(bucket.first?.networkDownloadBytesPerSecond, 10)
+        XCTAssertEqual(bucket.first?.diskWriteBytesPerSecond, 4)
+    }
+
+    func testAllUnavailableRowsCountButHaveNoAveragesOrPeaksAfterReopen() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let time = Date(timeIntervalSince1970: 2_000_000_000)
+        let missing = MetricAvailability(cpu: false, memory: false, network: false, disk: false)
+        let writer = try HistoryStore(url: fixture.databaseURL)
+        try await writer.addSystemSample(.fixture(at: time, cpu: 87, memory: 0, availability: missing))
+        let reader = try HistoryStore(url: fixture.databaseURL)
+        let summary = try await reader.loadTaskSummary(since: time, until: time)
+        XCTAssertEqual(summary.samples, 1)
+        let history = try await reader.loadSystemHistory(since: time, until: time, maxPoints: 1)
+        XCTAssertEqual(history.first?.availability, missing)
+        for metric in [summary.cpuPercent, summary.memoryUsedBytes, summary.swapUsedBytes,
+                       summary.networkDownloadBps, summary.networkUploadBps, summary.diskReadBps, summary.diskWriteBps] {
+            XCTAssertEqual(metric, .init(avg: nil, max: nil))
+        }
+    }
+
+    func testSamplerBaselineIsNotAZeroObservationInHistory() async throws {
+        XCTAssertEqual(SystemSnapshot.empty.availability, .init(cpu: false, memory: false, network: false, disk: false))
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let first = await SystemSampler().sample(includeProcesses: false)
+        XCTAssertFalse(first.availability.cpu)
+        XCTAssertFalse(first.availability.network)
+        XCTAssertFalse(first.availability.disk)
+        try await store.addSystemSample(first)
+        let end = first.timestamp.addingTimeInterval(1)
+        try await store.addSystemSample(.fixture(at: end, cpu: 60, download: 45, diskRead: 5))
+        let task = try await store.loadTaskSummary(since: first.timestamp, until: end)
+        XCTAssertEqual(task.samples, 2)
+        XCTAssertEqual(task.cpuPercent.avg, 60)
+        XCTAssertEqual(task.networkDownloadBps.avg, 45)
+        XCTAssertEqual(task.diskReadBps.avg, 5)
+    }
+
+    func testDownsamplingAndOldJSONKeepIndependentValidity() throws {
+        let start = Date(timeIntervalSince1970: 2_000_000_000)
+        let end = start.addingTimeInterval(3)
+        let live = [
+            HistoryPoint(snapshot: .fixture(at: start, cpu: 10)),
+            HistoryPoint(snapshot: .fixture(at: start.addingTimeInterval(1), cpu: 80, memory: 900, swap: 0,
+                availability: .init(disk: false, swap: false))),
+            HistoryPoint(snapshot: .fixture(at: start.addingTimeInterval(2), cpu: 0, memory: 0, swap: 300,
+                pressure: .critical, availability: .init(cpu: false, memory: false, disk: false, swap: true))),
+            HistoryPoint(snapshot: .fixture(at: end, cpu: 90))
+        ]
+        let points = HistoryPoint.mergedAndDownsampled(stored: [], live: live, since: start, until: end, maximumCount: 3)
+        let bucket = try XCTUnwrap(points.dropFirst().first)
+        XCTAssertEqual(bucket.cpuPercent, 80)
+        XCTAssertEqual(bucket.memoryUsedBytes, 900)
+        XCTAssertEqual(bucket.memoryPressure, .normal)
+        XCTAssertEqual(bucket.swapUsedBytes, 300)
+        XCTAssertEqual(bucket.availability, .init(disk: false))
+        let encoder = JSONEncoder(), decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(HistoryPoint.self, from: encoder.encode(bucket)), bucket)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(bucket)) as? [String: Any])
+        old.removeValue(forKey: "availability")
+        let restored = try decoder.decode(HistoryPoint.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(restored.availability, .init())
+        let flags = Data(#"{"cpu":true,"memory":false,"network":true,"disk":true}"#.utf8)
+        XCTAssertFalse(try decoder.decode(MetricAvailability.self, from: flags).swap)
+    }
+
+    func testTaskSummaryAggregatesRawPeaksAndInclusiveBoundsWithoutChartBuckets() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let start = Date(timeIntervalSince1970: 2_000_000_000)
+        let end = start.addingTimeInterval(0.5)
+        let empty = try await store.loadTaskSummary(since: start, until: end)
+        XCTAssertEqual(empty.samples, 0)
+        for metric in [empty.cpuPercent, empty.memoryUsedBytes, empty.swapUsedBytes,
+                       empty.networkDownloadBps, empty.networkUploadBps, empty.diskReadBps, empty.diskWriteBps] {
+            XCTAssertNil(metric.avg)
+            XCTAssertNil(metric.max)
+        }
+        try await store.addSystemSample(.fixture(at: start.addingTimeInterval(-0.125), cpu: 100))
+        try await store.addSystemSample(.fixture(at: start, cpu: 3, memory: 100, swap: 0,
+                                                download: 10, upload: 240, diskRead: 70, diskWrite: 0))
+        try await store.addSystemSample(.fixture(at: end, cpu: 97, memory: 900, swap: 200,
+                                                download: 50, upload: 0, diskRead: 10, diskWrite: 30))
+        try await store.addSystemSample(.fixture(at: end.addingTimeInterval(0.125), cpu: 101))
+        let chart = try await store.loadSystemHistory(since: start, until: end, maxPoints: 4096)
+        XCTAssertEqual(chart.map(\.cpuPercent), [50])
+        let raw = try await store.loadTaskSummary(since: start, until: end)
+        XCTAssertEqual(raw.samples, 2)
+        XCTAssertEqual(raw.cpuPercent, .init(avg: 50, max: 97))
+        XCTAssertEqual(raw.memoryUsedBytes, .init(avg: 500, max: 900))
+        XCTAssertEqual(raw.swapUsedBytes, .init(avg: 100, max: 200))
+        XCTAssertEqual(raw.networkDownloadBps, .init(avg: 30, max: 50))
+        XCTAssertEqual(raw.networkUploadBps, .init(avg: 120, max: 240))
+        XCTAssertEqual(raw.diskReadBps, .init(avg: 40, max: 70))
+        XCTAssertEqual(raw.diskWriteBps, .init(avg: 15, max: 30))
+    }
+
     func testBatteryExpiryPreservesActiveAndBoundarySessionsAndDefaultResourcePurgeKeepsBatteryHistory() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let cutoff = Date(timeIntervalSince1970: 2_000_000_000)
         func session(_ id: String, end: Date?) -> BatterySessionRecord {
@@ -39,7 +161,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testPurgesSamplesOlderThanSevenDays() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let now = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -58,7 +180,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testDownsamplesLongHistoryToBoundedPointCount() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let start = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -77,7 +199,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testHistoryBucketsStayWithinRequestedRangeAndPointLimit() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let since = Date(timeIntervalSince1970: 2_000_000_003)
         let until = since.addingTimeInterval(600)
@@ -94,7 +216,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testHistoryBucketsAggregateInclusiveBoundarySamples() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let since = Date(timeIntervalSince1970: 2_000_000_123)
         let samples: [(Int, Double, UInt64, Double, Double, Double, Double)] = [
@@ -144,7 +266,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testStoredHistoryStopsBeforeNonalignedLiveSample() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let since = Date(timeIntervalSince1970: 2_000_000_000)
         let firstLive = since.addingTimeInterval(3.5)
@@ -225,7 +347,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testStoresTaskMarkersForOptionalExternalIntegration() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let timestamp = Date(timeIntervalSince1970: 2_000_000_000)
         let marker = TaskMarker(
@@ -244,7 +366,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testMigratesLegacyDatabaseWithoutLosingSystemHistory() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let timestamp = Date(timeIntervalSince1970: 2_000_000_000)
         try createLegacyDatabase(at: fixture.databaseURL, timestamp: timestamp)
 
@@ -256,7 +378,7 @@ final class HistoryStoreTests: XCTestCase {
         )
 
         let schemaVersion = await store.schemaVersion()
-        XCTAssertEqual(schemaVersion, 3)
+        XCTAssertEqual(schemaVersion, 4)
         XCTAssertEqual(points.count, 1)
         XCTAssertEqual(points.first?.cpuPercent, 42)
         XCTAssertEqual(points.first?.swapUsedBytes, 0)
@@ -264,13 +386,13 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testMigratesV1DatabaseToV2AndPersistsSwapAndMemoryPressure() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let v1Timestamp = Date(timeIntervalSince1970: 2_000_000_000)
         try createV1Database(at: fixture.databaseURL, timestamp: v1Timestamp)
 
         let store = try HistoryStore(url: fixture.databaseURL)
         let schemaVersion = await store.schemaVersion()
-        XCTAssertEqual(schemaVersion, 3)
+        XCTAssertEqual(schemaVersion, 4)
 
         let v2Timestamp = v1Timestamp.addingTimeInterval(15)
         try await store.addSystemSample(
@@ -284,9 +406,45 @@ final class HistoryStoreTests: XCTestCase {
         )
         XCTAssertEqual(points.count, 2)
         XCTAssertEqual(points[0].swapUsedBytes, 0)
+        XCTAssertFalse(points[0].availability.swap)
         XCTAssertEqual(points[0].memoryPressure, .normal)
         XCTAssertEqual(points[1].swapUsedBytes, 4_500_000_000)
         XCTAssertEqual(points[1].memoryPressure, .warning)
+        let summary = try await store.loadTaskSummary(since: v1Timestamp, until: v2Timestamp)
+        XCTAssertEqual(summary.swapUsedBytes.avg, 4_500_000_000)
+    }
+
+    func testV3MigrationKeepsOldMetricsWithoutInventingRSSOrFootprint() async throws {
+        let fixture = try TemporaryHistoryFixture(self)
+        let timestamp = Date(timeIntervalSince1970: 2_000_000_000)
+        try createV1Database(at: fixture.databaseURL, timestamp: timestamp)
+        do {
+            var db: OpaquePointer?
+            XCTAssertEqual(sqlite3_open(fixture.databaseURL.path, &db), SQLITE_OK)
+            defer { sqlite3_close(db) }
+            let sql = """
+            ALTER TABLE system_samples ADD COLUMN swap_used_bytes INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE system_samples ADD COLUMN memory_pressure TEXT NOT NULL DEFAULT 'normal';
+            ALTER TABLE system_samples ADD COLUMN gpu_percent REAL;
+            CREATE TABLE process_samples (timestamp REAL, group_key TEXT, display_name TEXT, explanation TEXT,
+                category TEXT, cpu_percent REAL, resident_bytes INTEGER, process_count INTEGER,
+                PRIMARY KEY(timestamp,group_key));
+            INSERT INTO process_samples VALUES (2000000000,'legacy','Legacy','','other',5,750,1);
+            PRAGMA user_version = 3;
+            """
+            XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        }
+        let store = try HistoryStore(url: fixture.databaseURL)
+        let version = await store.schemaVersion()
+        XCTAssertEqual(version, 4)
+        let summary = try await store.loadTaskSummary(since: timestamp, until: timestamp)
+        XCTAssertEqual(summary.cpuPercent.avg, 33)
+        XCTAssertEqual(summary.swapUsedBytes.avg, 0)
+        let groups = try await store.loadTopProcessGroups(since: timestamp, until: timestamp)
+        let legacy = try XCTUnwrap(groups.first)
+        XCTAssertEqual(legacy.residentBytes, 750)
+        XCTAssertNil(legacy.residentRSSBytes)
+        XCTAssertNil(legacy.physicalFootprintBytes)
     }
 
     func testTimeBucketedDownsamplingPreservesDistributionAcrossNonUniformDensity() throws {
@@ -343,7 +501,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testLoadTopProcessGroupsRanksCPUByTimeWeightedShareAndMemoryByPeak() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let start = Date(timeIntervalSince1970: 2_000_000_000)
 
@@ -406,7 +564,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testStoresUsageAndBuildsDailyBatteryReport() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -474,7 +632,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testRecentInvalidBatterySessionsDoNotHideOlderEstimateCandidates() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let start = Date(timeIntervalSince1970: 2_000_000_000)
         let validSessions = [
@@ -533,7 +691,7 @@ final class HistoryStoreTests: XCTestCase {
     }
 
     func testBatteryStartBoundaryInvalidationPersistsAcrossReload() async throws {
-        let fixture = try TemporaryHistoryFixture()
+        let fixture = try TemporaryHistoryFixture(self)
         let store = try HistoryStore(url: fixture.databaseURL)
         let start = Date(timeIntervalSince1970: 2_000_000_000)
         let known = BatterySessionRecord(
@@ -582,13 +740,13 @@ final class HistoryStoreTests: XCTestCase {
 }
 
 private struct TemporaryHistoryFixture {
-    let directoryURL: URL
     let databaseURL: URL
 
-    init() throws {
-        directoryURL = FileManager.default.temporaryDirectory
+    init(_ test: XCTestCase) throws {
+        let directoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("PurrCoreTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+        test.addTeardownBlock { try FileManager.default.removeItem(at: directoryURL) }
         databaseURL = directoryURL.appendingPathComponent("history.sqlite3")
     }
 }
@@ -603,7 +761,8 @@ private extension SystemSnapshot {
         download: Double = 100,
         upload: Double = 50,
         diskRead: Double = 200,
-        diskWrite: Double = 75
+        diskWrite: Double = 75,
+        availability: MetricAvailability = .init()
     ) -> SystemSnapshot {
         SystemSnapshot(
             timestamp: date,
@@ -612,7 +771,8 @@ private extension SystemSnapshot {
             network: ThroughputSnapshot(downloadBytesPerSecond: download, uploadBytesPerSecond: upload),
             disk: ThroughputSnapshot(downloadBytesPerSecond: diskRead, uploadBytesPerSecond: diskWrite),
             thermalState: .nominal,
-            processes: []
+            processes: [],
+            availability: availability
         )
     }
 }

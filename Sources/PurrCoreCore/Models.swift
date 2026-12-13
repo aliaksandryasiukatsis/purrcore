@@ -70,6 +70,12 @@ public struct MemorySnapshot: Codable, Equatable, Sendable {
     public let cachedBytes: UInt64
     public let swapUsedBytes: UInt64
     public let pressure: MemoryPressureLevel
+    public internal(set) var swapInBytesPerSecond: Double
+    public internal(set) var swapOutBytesPerSecond: Double
+    /// Cumulative traffic across observed intervals since this sampler started, not allocated swap.
+    public internal(set) var swapInBytes: UInt64
+    public internal(set) var swapOutBytes: UInt64
+    public internal(set) var hasSwapRate: Bool
 
     public init(
         totalBytes: UInt64,
@@ -79,7 +85,12 @@ public struct MemorySnapshot: Codable, Equatable, Sendable {
         compressedBytes: UInt64,
         cachedBytes: UInt64,
         swapUsedBytes: UInt64,
-        pressure: MemoryPressureLevel
+        pressure: MemoryPressureLevel,
+        swapInBytesPerSecond: Double = 0,
+        swapOutBytesPerSecond: Double = 0,
+        swapInBytes: UInt64 = 0,
+        swapOutBytes: UInt64 = 0,
+        hasSwapRate: Bool = false
     ) {
         self.totalBytes = totalBytes
         self.usedBytes = usedBytes
@@ -89,6 +100,30 @@ public struct MemorySnapshot: Codable, Equatable, Sendable {
         self.cachedBytes = cachedBytes
         self.swapUsedBytes = swapUsedBytes
         self.pressure = pressure
+        self.swapInBytesPerSecond = swapInBytesPerSecond
+        self.swapOutBytesPerSecond = swapOutBytesPerSecond
+        self.swapInBytes = swapInBytes
+        self.swapOutBytes = swapOutBytes
+        self.hasSwapRate = hasSwapRate
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            totalBytes: try values.decode(UInt64.self, forKey: .totalBytes),
+            usedBytes: try values.decode(UInt64.self, forKey: .usedBytes),
+            appBytes: try values.decode(UInt64.self, forKey: .appBytes),
+            wiredBytes: try values.decode(UInt64.self, forKey: .wiredBytes),
+            compressedBytes: try values.decode(UInt64.self, forKey: .compressedBytes),
+            cachedBytes: try values.decode(UInt64.self, forKey: .cachedBytes),
+            swapUsedBytes: try values.decode(UInt64.self, forKey: .swapUsedBytes),
+            pressure: try values.decode(MemoryPressureLevel.self, forKey: .pressure),
+            swapInBytesPerSecond: try values.decodeIfPresent(Double.self, forKey: .swapInBytesPerSecond) ?? 0,
+            swapOutBytesPerSecond: try values.decodeIfPresent(Double.self, forKey: .swapOutBytesPerSecond) ?? 0,
+            swapInBytes: try values.decodeIfPresent(UInt64.self, forKey: .swapInBytes) ?? 0,
+            swapOutBytes: try values.decodeIfPresent(UInt64.self, forKey: .swapOutBytes) ?? 0,
+            hasSwapRate: try values.decodeIfPresent(Bool.self, forKey: .hasSwapRate) ?? false
+        )
     }
 
     public var usedFraction: Double {
@@ -117,7 +152,11 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
     public let explanation: String
     public let category: ProcessCategory
     public let cpuPercent: Double
+    /// Historical UI ranking value: footprint when complete, otherwise the group's RSS.
+    /// Pre-0.9 database rows have no reliable provenance; never export this as RSS.
     public let residentBytes: UInt64
+    public let residentRSSBytes: UInt64?
+    public let physicalFootprintBytes: UInt64?
     public let processCount: Int
     public let representativePID: Int32?
     public let representativeStartSeconds: UInt64?
@@ -133,6 +172,8 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
         cpuPercent: Double,
         residentBytes: UInt64,
         processCount: Int,
+        residentRSSBytes: UInt64? = nil,
+        physicalFootprintBytes: UInt64? = nil,
         representativePID: Int32? = nil,
         representativeStartSeconds: UInt64? = nil,
         representativeStartMicroseconds: UInt64? = nil,
@@ -145,6 +186,8 @@ public struct ProcessGroupSample: Identifiable, Codable, Equatable, Sendable {
         self.category = category
         self.cpuPercent = max(cpuPercent, 0)
         self.residentBytes = residentBytes
+        self.residentRSSBytes = residentRSSBytes
+        self.physicalFootprintBytes = physicalFootprintBytes
         self.processCount = max(processCount, 1)
         self.representativePID = representativePID
         self.representativeStartSeconds = representativeStartSeconds
@@ -164,12 +207,22 @@ public struct MetricAvailability: Codable, Equatable, Sendable {
     public var memory: Bool
     public var network: Bool
     public var disk: Bool
+    // Old snapshots only recorded one memory flag. The swap sysctl can fail independently.
+    public var swap: Bool
 
-    public init(cpu: Bool = true, memory: Bool = true, network: Bool = true, disk: Bool = true) {
+    public init(cpu: Bool = true, memory: Bool = true, network: Bool = true, disk: Bool = true, swap: Bool? = nil) {
         self.cpu = cpu
         self.memory = memory
         self.network = network
         self.disk = disk
+        self.swap = swap ?? memory
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(cpu: c.decode(Bool.self, forKey: .cpu), memory: c.decode(Bool.self, forKey: .memory),
+                      network: c.decode(Bool.self, forKey: .network), disk: c.decode(Bool.self, forKey: .disk),
+                      swap: c.decodeIfPresent(Bool.self, forKey: .swap))
     }
 }
 
@@ -258,7 +311,8 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
         network: .zero,
         disk: .zero,
         thermalState: .unknown,
-        processes: []
+        processes: [],
+        availability: .init(cpu: false, memory: false, network: false, disk: false)
     )
 }
 
@@ -275,6 +329,7 @@ public struct HistoryPoint: Identifiable, Codable, Equatable, Sendable {
     public let networkUploadBytesPerSecond: Double
     public let diskReadBytesPerSecond: Double
     public let diskWriteBytesPerSecond: Double
+    public let availability: MetricAvailability
 
     public init(
         timestamp: Date,
@@ -286,7 +341,8 @@ public struct HistoryPoint: Identifiable, Codable, Equatable, Sendable {
         networkDownloadBytesPerSecond: Double,
         networkUploadBytesPerSecond: Double,
         diskReadBytesPerSecond: Double,
-        diskWriteBytesPerSecond: Double
+        diskWriteBytesPerSecond: Double,
+        availability: MetricAvailability = .init()
     ) {
         self.timestamp = timestamp
         self.cpuPercent = cpuPercent
@@ -298,6 +354,24 @@ public struct HistoryPoint: Identifiable, Codable, Equatable, Sendable {
         self.networkUploadBytesPerSecond = networkUploadBytesPerSecond
         self.diskReadBytesPerSecond = diskReadBytesPerSecond
         self.diskWriteBytesPerSecond = diskWriteBytesPerSecond
+        self.availability = availability
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            timestamp: c.decode(Date.self, forKey: .timestamp),
+            cpuPercent: c.decode(Double.self, forKey: .cpuPercent),
+            gpuPercent: c.decodeIfPresent(Double.self, forKey: .gpuPercent),
+            memoryUsedBytes: c.decode(UInt64.self, forKey: .memoryUsedBytes),
+            swapUsedBytes: c.decode(UInt64.self, forKey: .swapUsedBytes),
+            memoryPressure: c.decode(MemoryPressureLevel.self, forKey: .memoryPressure),
+            networkDownloadBytesPerSecond: c.decode(Double.self, forKey: .networkDownloadBytesPerSecond),
+            networkUploadBytesPerSecond: c.decode(Double.self, forKey: .networkUploadBytesPerSecond),
+            diskReadBytesPerSecond: c.decode(Double.self, forKey: .diskReadBytesPerSecond),
+            diskWriteBytesPerSecond: c.decode(Double.self, forKey: .diskWriteBytesPerSecond),
+            availability: c.decodeIfPresent(MetricAvailability.self, forKey: .availability) ?? .init()
+        )
     }
 
     public init(snapshot: SystemSnapshot) {
@@ -311,7 +385,8 @@ public struct HistoryPoint: Identifiable, Codable, Equatable, Sendable {
             networkDownloadBytesPerSecond: snapshot.network.downloadBytesPerSecond,
             networkUploadBytesPerSecond: snapshot.network.uploadBytesPerSecond,
             diskReadBytesPerSecond: snapshot.disk.downloadBytesPerSecond,
-            diskWriteBytesPerSecond: snapshot.disk.uploadBytesPerSecond
+            diskWriteBytesPerSecond: snapshot.disk.uploadBytesPerSecond,
+            availability: snapshot.availability
         )
     }
 
@@ -382,24 +457,33 @@ public struct HistoryPoint: Identifiable, Codable, Equatable, Sendable {
     }
 
     private static func averagePoint(_ readings: [HistoryPoint]) -> HistoryPoint {
-        let count = Double(readings.count)
-        func average(_ value: (HistoryPoint) -> Double) -> Double {
-            readings.reduce(0) { $0 + value($1) } / count
+        if readings.count == 1 { return readings[0] }
+        func average(_ points: [HistoryPoint], _ value: (HistoryPoint) -> Double) -> Double {
+            guard !points.isEmpty else { return 0 }
+            return points.reduce(0) { $0 + value($1) } / Double(points.count)
         }
-        let maxSeverity = readings.map(\.memoryPressure.severity).max() ?? 0
+        let complete = readings.allSatisfy { $0.availability == MetricAvailability() }
+        let cpu = complete ? readings : readings.filter(\.availability.cpu)
+        let memory = complete ? readings : readings.filter(\.availability.memory)
+        let swap = complete ? readings : readings.filter(\.availability.swap)
+        let network = complete ? readings : readings.filter(\.availability.network)
+        let disk = complete ? readings : readings.filter(\.availability.disk)
+        let maxSeverity = memory.map(\.memoryPressure.severity).max() ?? 0
         let gpuReadings = readings.compactMap(\.gpuPercent)
         let averageGPU = gpuReadings.isEmpty ? nil : (gpuReadings.reduce(0, +) / Double(gpuReadings.count))
         return HistoryPoint(
-            timestamp: Date(timeIntervalSince1970: average { $0.timestamp.timeIntervalSince1970 }),
-            cpuPercent: average(\.cpuPercent),
+            timestamp: Date(timeIntervalSince1970: average(readings) { $0.timestamp.timeIntervalSince1970 }),
+            cpuPercent: average(cpu, \.cpuPercent),
             gpuPercent: averageGPU,
-            memoryUsedBytes: UInt64(max(average { Double($0.memoryUsedBytes) }, 0)),
-            swapUsedBytes: UInt64(max(average { Double($0.swapUsedBytes) }, 0)),
+            memoryUsedBytes: UInt64(max(average(memory) { Double($0.memoryUsedBytes) }, 0)),
+            swapUsedBytes: UInt64(max(average(swap) { Double($0.swapUsedBytes) }, 0)),
             memoryPressure: .fromSeverity(maxSeverity),
-            networkDownloadBytesPerSecond: average(\.networkDownloadBytesPerSecond),
-            networkUploadBytesPerSecond: average(\.networkUploadBytesPerSecond),
-            diskReadBytesPerSecond: average(\.diskReadBytesPerSecond),
-            diskWriteBytesPerSecond: average(\.diskWriteBytesPerSecond)
+            networkDownloadBytesPerSecond: average(network, \.networkDownloadBytesPerSecond),
+            networkUploadBytesPerSecond: average(network, \.networkUploadBytesPerSecond),
+            diskReadBytesPerSecond: average(disk, \.diskReadBytesPerSecond),
+            diskWriteBytesPerSecond: average(disk, \.diskWriteBytesPerSecond),
+            availability: .init(cpu: !cpu.isEmpty, memory: !memory.isEmpty, network: !network.isEmpty,
+                                disk: !disk.isEmpty, swap: !swap.isEmpty)
         )
     }
 }

@@ -138,7 +138,7 @@ final class V060FeaturesTests: XCTestCase {
             localSHA: shaOld,
             headCommit: head,
             manifest: manifestOld,
-            repository: "aliaksandryasiukatsis/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore", architecture: "arm64"
         )
         XCTAssertEqual(pending, .buildInProgress(headSHA: shaNew))
 
@@ -159,7 +159,7 @@ final class V060FeaturesTests: XCTestCase {
             localSHA: shaOld,
             headCommit: head,
             manifest: manifestNew,
-            repository: "aliaksandryasiukatsis/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore", architecture: "arm64"
         )
         if case .updateAvailable(let candidate) = available {
             XCTAssertEqual(candidate.shortSHA, "2222222")
@@ -173,9 +173,66 @@ final class V060FeaturesTests: XCTestCase {
             localSHA: shaNew,
             headCommit: head,
             manifest: manifestNew,
-            repository: "aliaksandryasiukatsis/purrcore"
+            repository: "aliaksandryasiukatsis/purrcore", architecture: "arm64"
         )
         XCTAssertEqual(current, .upToDate(sha: shaNew))
+    }
+
+    private func manifest(_ sha: String, digest: String = String(repeating: "a", count: 64),
+                          architecture: String? = nil) -> CommitBuildManifest {
+        CommitBuildManifest(repo: "a/b", branch: "main", sha: sha, shortSHA: String(sha.prefix(7)),
+            version: "1", commitTitle: "", publishedAt: "", assetName: "PurrCore-macos-arm64.zip",
+            assetURL: "https://github.com/a/b/releases/download/latest-main/PurrCore-macos-arm64.zip",
+            sha256: digest, architecture: architecture)
+    }
+
+    func testThreeDistinctSHAsNeverOfferStaleManifest() {
+        let head = GitHubCommitHeadPayload(sha: "634f38a", htmlURL: nil, commit: .init(message: "HEAD"))
+        XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+            manifest: manifest("de44af8"), repository: "a/b", architecture: "arm64"),
+            .noBuildForHead(headSHA: head.sha))
+        XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: nil,
+            manifest: manifest("de44af8"), repository: "a/b", architecture: "arm64"), .headUnavailable)
+        XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: nil, headCommit: head,
+            manifest: manifest(head.sha), repository: "a/b", architecture: "arm64"), .localCommitUnknown)
+        XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+            manifest: nil, repository: "a/b", architecture: "arm64"), .noBuildForHead(headSHA: head.sha))
+        XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+            manifest: manifest(head.sha), repository: "another/repo", architecture: "arm64"), .rejectedManifest)
+    }
+
+    func testManifestRequiresLowercaseHexSHA256() throws {
+        let head = GitHubCommitHeadPayload(sha: "634f38a", htmlURL: nil, commit: .init(message: "HEAD"))
+        let valid = String(repeating: "a", count: 64)
+        for digest in ["", valid.uppercased(), String(repeating: "g", count: 64), String(valid.dropLast()), valid + "0", valid + "\n"] {
+            XCTAssertEqual(CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+                manifest: manifest(head.sha, digest: digest), repository: "a/b", architecture: "arm64"),
+                .rejectedManifest)
+        }
+        let data = try JSONEncoder().encode(manifest(head.sha))
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        object.removeValue(forKey: "sha256")
+        XCTAssertThrowsError(try JSONDecoder().decode(CommitBuildManifest.self, from: JSONSerialization.data(withJSONObject: object)))
+    }
+
+    func testManifestArchitectureAndEmbeddedSHAAreMandatoryMatches() throws {
+        let head = GitHubCommitHeadPayload(sha: String(repeating: "a", count: 40), htmlURL: nil, commit: .init(message: "HEAD"))
+        func resolve(_ declared: String?, host: String) -> CommitUpdateResolution {
+            CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+                manifest: manifest(head.sha, architecture: declared), repository: "a/b", architecture: host)
+        }
+        XCTAssertEqual(resolve("x86_64", host: "arm64"), .rejectedManifest, "Declared arch contradicts asset")
+        XCTAssertEqual(resolve(nil, host: "x86_64"), .unsupportedArchitecture)
+        XCTAssertEqual(resolve("arm64", host: "x86_64"), .unsupportedArchitecture)
+        guard case let .updateAvailable(candidate) = resolve("arm64", host: "arm64") else {
+            return XCTFail("Valid manifest was rejected")
+        }
+        XCTAssertEqual(candidate.expectedSHA256.count, 64)
+        XCTAssertTrue(candidate.matchesTargetCommit(head.sha))
+        XCTAssertFalse(candidate.matchesTargetCommit(String(repeating: "b", count: 40)), "HEAD advanced after check")
+        for raw: String? in [nil, "", "aaaaaaa", "de44af8", "unknown"] {
+            XCTAssertFalse(candidate.matchesTargetCommit(raw))
+        }
     }
 
     func testSmartAlertTrackerRespectsSustainedDurationAndCooldown() {
@@ -214,14 +271,20 @@ final class V060FeaturesTests: XCTestCase {
         }
 
         XCTAssertTrue(tracker.evaluate(snapshot: makeSnap(at: t0, cpu: 92), ssd: nil, now: t0).isEmpty)
-        XCTAssertTrue(tracker.evaluate(snapshot: makeSnap(at: t0.addingTimeInterval(120), cpu: 90), ssd: nil, now: t0.addingTimeInterval(120)).isEmpty)
+        for seconds in Array(stride(from: 5, through: 175, by: 5)) + [179] {
+            let now = t0.addingTimeInterval(Double(seconds))
+            XCTAssertTrue(tracker.evaluate(snapshot: makeSnap(at: now, cpu: 90), ssd: nil, now: now).isEmpty)
+        }
 
         let fired = tracker.evaluate(snapshot: makeSnap(at: t0.addingTimeInterval(181), cpu: 91), ssd: nil, now: t0.addingTimeInterval(181))
         XCTAssertEqual(fired.map(\.kind), [.sustainedHighCPU])
         XCTAssertEqual(fired.first?.topProcessName, "Google Chrome")
 
         // Cooldown blocks immediate repeat
-        XCTAssertTrue(tracker.evaluate(snapshot: makeSnap(at: t0.addingTimeInterval(200), cpu: 95), ssd: nil, now: t0.addingTimeInterval(200)).isEmpty)
+        for seconds in [186, 191, 196, 200] {
+            let now = t0.addingTimeInterval(Double(seconds))
+            XCTAssertTrue(tracker.evaluate(snapshot: makeSnap(at: now, cpu: 95), ssd: nil, now: now).isEmpty)
+        }
     }
 
     func testHistoryStorePersistsAndAveragesGPUPercent() async throws {

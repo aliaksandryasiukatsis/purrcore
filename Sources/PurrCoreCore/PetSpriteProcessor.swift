@@ -117,6 +117,7 @@ public enum PetSpriteProcessor {
     private static let maxCellSide = 384
 
     public static func loadSourceImage(from url: URL) throws -> (frames: [CGImage], isAnimated: Bool) {
+        try Task.checkCancellation()
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true, let size = values.fileSize, size <= PetPhotoStore.maximumInputBytes else {
             throw PetAnimationError.invalidImage
@@ -129,6 +130,7 @@ public enum PetSpriteProcessor {
     }
 
     public static func loadSourceImage(from data: Data) throws -> (frames: [CGImage], isAnimated: Bool) {
+        try Task.checkCancellation()
         guard data.count <= PetPhotoStore.maximumInputBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         else {
@@ -142,6 +144,7 @@ public enum PetSpriteProcessor {
             var extracted: [CGImage] = []
             extracted.reserveCapacity(indices.count)
             for idx in indices {
+                try Task.checkCancellation()
                 if let image = decodeFrame(from: source, at: idx, maxPixelSize: 1_024) {
                     extracted.append(image)
                 }
@@ -174,6 +177,7 @@ public enum PetSpriteProcessor {
         isAnimated: Bool,
         options: PetImportOptions = PetImportOptions()
     ) throws -> PetProcessedSprite {
+        try Task.checkCancellation()
         guard let first = sourceFrames.first else { throw PetAnimationError.invalidImage }
 
         let rawCells: [CGImage]
@@ -187,6 +191,7 @@ public enum PetSpriteProcessor {
             usedRows = 1
         } else {
             let (cols, rows) = resolveGrid(for: first, options: options)
+            try Task.checkCancellation()
             usedCols = cols
             usedRows = rows
             detectedSinglePhoto = (cols == 1 && rows == 1)
@@ -196,6 +201,7 @@ public enum PetSpriteProcessor {
             } else {
                 sheetImage = first
             }
+            try Task.checkCancellation()
             rawCells = try sliceGrid(image: sheetImage, columns: cols, rows: rows, insetFraction: options.cellInsetFraction)
         }
 
@@ -206,7 +212,9 @@ public enum PetSpriteProcessor {
         var removedOverlayImage: CGImage?
 
         for (index, cell) in rawCells.enumerated() {
-            let result = removeBackgroundIfNeeded(from: cell, options: options)
+            try Task.checkCancellation()
+            let result = try removeBackgroundIfNeeded(from: cell, options: options)
+            try Task.checkCancellation()
             didRemoveBackground = didRemoveBackground || result.removed
             backgroundGuardTriggered = backgroundGuardTriggered || result.guardTriggered
             if index == 0, result.removed {
@@ -222,10 +230,10 @@ public enum PetSpriteProcessor {
             cleanedCells.append(oriented)
         }
 
-        let boxes = cleanedCells.map(opaqueBounds(in:))
         var filteredPairs: [(CGImage, CGRect)] = []
-        for (idx, cell) in cleanedCells.enumerated() {
-            let box = boxes[idx]
+        for cell in cleanedCells {
+            try Task.checkCancellation()
+            let box = opaqueBounds(in: cell)
             if !box.isNull && box.width >= 2 && box.height >= 2 {
                 filteredPairs.append((cell, box))
             } else if !options.skipEmptyTrailingFrames {
@@ -258,7 +266,8 @@ public enum PetSpriteProcessor {
         let keptFrames = keptIndices.map { allNormalizedFrames[$0] }
 
         // Evaluate cyclic pose smoothness and optionally reorder scrambled AI frames.
-        let orderEval = evaluateCyclicOrder(for: keptFrames)
+        try Task.checkCancellation()
+        let orderEval = try evaluateCyclicOrder(for: keptFrames)
         let finalIndices: [Int]
         let finalFrames: [CGImage]
         if options.autoOrderFrames && keptFrames.count >= 4 {
@@ -270,6 +279,7 @@ public enum PetSpriteProcessor {
         }
 
         let strip = try composeHorizontalStrip(from: finalFrames)
+        try Task.checkCancellation()
         return PetProcessedSprite(
             frames: finalFrames,
             allExtractedFrames: allNormalizedFrames,
@@ -329,6 +339,7 @@ public enum PetSpriteProcessor {
         var bestSeamFG = 1.0
 
         for (cols, rows) in candidates {
+            if Task.isCancelled { break }
             let cellAspect = (Double(width) / Double(cols)) / max(Double(height) / Double(rows), 1)
             // Penalize absurdly thin or tall cells; pets usually live in 0.55...2.2 aspect cells.
             if cellAspect < 0.35 || cellAspect > 3.2 { continue }
@@ -513,7 +524,7 @@ public enum PetSpriteProcessor {
     private static func removeBackgroundIfNeeded(
         from image: CGImage,
         options: PetImportOptions
-    ) -> BackgroundRemovalResult {
+    ) throws -> BackgroundRemovalResult {
         switch options.backgroundMode {
         case .none:
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
@@ -521,14 +532,15 @@ public enum PetSpriteProcessor {
             if let masked = applyVisionForegroundMask(to: image) {
                 return BackgroundRemovalResult(image: masked, removed: true, guardTriggered: false)
             }
-            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            return try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .solidBorder:
-            return applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            return try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .auto:
             if hasTransparentBorder(image) {
                 return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
             }
-            let flood = applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            let flood = try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            try Task.checkCancellation()
             if flood.guardTriggered {
                 // White cat on white blanket / black cat on dark floor: fall back to Vision foreground mask.
                 if let masked = applyVisionForegroundMask(to: image) {
@@ -558,7 +570,8 @@ public enum PetSpriteProcessor {
     /// Removes solid OR 2-color fake-checkerboard backgrounds starting strictly from cell borders,
     /// protects white/neutral fur next to chromatic pastel backgrounds (e.g. mint green), removes enclosed
     /// chromatic background pockets trapped between tucked legs, and de-spills colored edge halos.
-    private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) -> BackgroundRemovalResult {
+    private static func applyBorderFloodFill(to image: CGImage, tolerance: Double) throws -> BackgroundRemovalResult {
+        try Task.checkCancellation()
         guard let (initialPixels, width, height) = readRGBA(image), width >= 2, height >= 2 else {
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         }
@@ -674,6 +687,7 @@ public enum PetSpriteProcessor {
 
         var head = 0
         while head < queue.count {
+            if head.isMultiple(of: 16_384) { try Task.checkCancellation() }
             let pos = queue[head]
             head += 1
             let x = pos % width
@@ -700,6 +714,7 @@ public enum PetSpriteProcessor {
             var holeVisited = visited
             var component: [Int] = []
             for start in 0..<(width * height) where holeVisited[start] == 0 {
+                if start.isMultiple(of: 16_384) { try Task.checkCancellation() }
                 let off = start * 4
                 guard pixels[off + 3] >= 16,
                       matchesChromaAligned(
@@ -717,6 +732,7 @@ public enum PetSpriteProcessor {
                 holeVisited[start] = 1
                 var cHead = 0
                 while cHead < component.count {
+                    if cHead.isMultiple(of: 16_384) { try Task.checkCancellation() }
                     let pos = component[cHead]
                     cHead += 1
                     let x = pos % width
@@ -749,6 +765,7 @@ public enum PetSpriteProcessor {
         }
 
         // Clear background pixels.
+        try Task.checkCancellation()
         for pos in 0..<(width * height) {
             let off = pos * 4
             if removed[pos] == 1 {
@@ -766,6 +783,7 @@ public enum PetSpriteProcessor {
         let redDominantBG = primaryMetric.isChromatic && primaryBG.r > primaryBG.g + 18 && primaryBG.r > primaryBG.b + 18
 
         for y in 0..<height {
+            try Task.checkCancellation()
             for x in 0..<width {
                 let pos = y * width + x
                 guard removed[pos] == 0 else { continue }
@@ -1095,6 +1113,7 @@ public enum PetSpriteProcessor {
         let maxHop = CGFloat(max(2, Int((drawH * 0.14).rounded())))
 
         return try (0..<8).map { idx in
+            try Task.checkCancellation()
             guard let ctx = CGContext(
                 data: nil,
                 width: outW,
@@ -1147,8 +1166,9 @@ public enum PetSpriteProcessor {
         }
 
         // Pass 1: Density-weighted torso/head core analysis per frame.
-        let stats: [FrameCoreStats] = pairs.map { frame, box in
-            analyzeFrameCore(frame: frame, box: box)
+        let stats: [FrameCoreStats] = try pairs.map { frame, box in
+            try Task.checkCancellation()
+            return analyzeFrameCore(frame: frame, box: box)
         }
 
         let sortedAreas = stats.map(\.totalArea).sorted()
@@ -1182,7 +1202,7 @@ public enum PetSpriteProcessor {
         let baseH = max(1.0, maxRelY - minRelY)
 
         // Pass 2: 2D mean-torso template correlation refinement on a fast 48x32 alpha grid.
-        let fineOffsets = refineOffsetsAgainstMeanTemplate(
+        let fineOffsets = try refineOffsetsAgainstMeanTemplate(
             pairs: pairs,
             stats: stats,
             scales: perFrameScales,
@@ -1217,6 +1237,7 @@ public enum PetSpriteProcessor {
         let outH = max(1, Int((canvasRawH * globalScale).rounded()))
 
         return try pairs.enumerated().map { idx, pair in
+            try Task.checkCancellation()
             let st = stats[idx]
             let s = perFrameScales[idx] * globalScale
             let off = fineOffsets[idx]
@@ -1316,7 +1337,7 @@ public enum PetSpriteProcessor {
         minRelY: Double,
         baseW: Double,
         baseH: Double
-    ) -> [(dx: Double, dy: Double)] {
+    ) throws -> [(dx: Double, dy: Double)] {
         let fw = 48
         let fh = 32
         let sx = Double(fw) / max(baseW, 1.0)
@@ -1363,7 +1384,8 @@ public enum PetSpriteProcessor {
 
         let pxPerGridX = baseW / Double(fw)
         let pxPerGridY = baseH / Double(fh)
-        return masks.map { mask in
+        return try masks.map { mask in
+            try Task.checkCancellation()
             var bestScore = -Double.infinity
             var bestDx = 0
             var bestDy = 0
@@ -1402,7 +1424,7 @@ public enum PetSpriteProcessor {
         let improvementPercent: Int
     }
 
-    private static func evaluateCyclicOrder(for frames: [CGImage]) -> CyclicOrderEvaluation {
+    private static func evaluateCyclicOrder(for frames: [CGImage]) throws -> CyclicOrderEvaluation {
         let n = frames.count
         let identity = Array(0..<n)
         guard n >= 4 else {
@@ -1437,6 +1459,7 @@ public enum PetSpriteProcessor {
 
         var dist = [[Double]](repeating: [Double](repeating: 0, count: n), count: n)
         for i in 0..<n {
+            try Task.checkCancellation()
             for j in (i + 1)..<n {
                 var num = 0.0
                 var den = 0.0
@@ -1609,6 +1632,7 @@ public enum PetSpriteProcessor {
             throw PetAnimationError.emptyFrames
         }
         return try pairs.map { frame, _ in
+            try Task.checkCancellation()
             let frameRect = CGRect(x: 0, y: 0, width: frame.width, height: frame.height)
             let safe = unionBox.intersection(frameRect)
             guard !safe.isNull, safe.width >= 1, safe.height >= 1,
@@ -1639,6 +1663,7 @@ public enum PetSpriteProcessor {
         ) else { throw PetAnimationError.invalidImage }
         context.interpolationQuality = .high
         for (idx, frame) in frames.enumerated() {
+            try Task.checkCancellation()
             context.draw(frame, in: CGRect(x: idx * cellW, y: 0, width: cellW, height: cellH))
         }
         guard let strip = context.makeImage() else { throw PetAnimationError.invalidImage }

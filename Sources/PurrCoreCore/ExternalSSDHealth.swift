@@ -7,6 +7,15 @@ public struct ExternalSSDVolume: Identifiable, Codable, Equatable, Sendable {
     public let name: String
     public let mountPoint: String?
     public let isWritable: Bool?
+
+    func matchesMount() -> Bool {
+        guard let mountPoint, !mountPoint.isEmpty, mountPoint != "/", !mountPoint.contains("\0") else { return false }
+        var fs = statfs()
+        guard statfs(mountPoint, &fs) == 0 else { return false }
+        let mount = withUnsafeBytes(of: &fs.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        let device = withUnsafeBytes(of: &fs.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        return mount == mountPoint && device == "/dev/" + id
+    }
 }
 
 public struct ExternalSSDIOStatistics: Codable, Equatable, Sendable {
@@ -36,6 +45,8 @@ public struct ExternalSSDHealthReport: Identifiable, Codable, Equatable, Sendabl
     public let isWritable: Bool?
     public let storage: SSDSnapshot?
     public var ioStatistics: ExternalSSDIOStatistics? = nil
+    // Missing in older reports; nil is never evidence of complete discovery.
+    public var hasCompleteMountInventory: Bool? = nil
 }
 
 enum ExternalSSDParsing {
@@ -67,11 +78,12 @@ enum ExternalSSDParsing {
     static func mount(_ value: Any?) -> String? {
         guard let path = value as? String else { return nil }
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return trimmed.isEmpty ? nil : path
     }
 
     static func candidates(_ list: [String: Any], disk: String) -> [[String: Any]] {
         guard let whole = (list["AllDisksAndPartitions"] as? [[String: Any]])?.first(where: { ($0["DeviceIdentifier"] as? String) == disk }) else { return [] }
+        if whole["Partitions"] != nil, !(whole["Partitions"] is [[String: Any]]) { return [] }
         let partitions = whole["Partitions"] as? [[String: Any]] ?? []
         return partitions.isEmpty ? [whole] : partitions
     }
@@ -96,12 +108,21 @@ enum ExternalSSDParsing {
         details: [String: [String: Any]],
         filesystemStorage: [String: SSDSnapshot],
         apfsAvailable: Bool
-    ) -> (volumes: [ExternalSSDVolume], storage: SSDSnapshot?) {
+    ) -> (volumes: [ExternalSSDVolume], storage: SSDSnapshot?, mountsComplete: Bool) {
         var volumes: [ExternalSSDVolume] = []
         var seen = Set<String>()
         var total: UInt64 = 0
         var free: UInt64 = 0
         var complete = true
+        var mountsComplete = !candidates.isEmpty
+        func knownDetail(_ id: String) -> [String: Any]? {
+            guard let detail = details[id], let path = detail["MountPoint"] as? String,
+                  path.isEmpty || path.hasPrefix("/") else {
+                mountsComplete = false
+                return nil
+            }
+            return detail
+        }
         var counted = false
         for pool in pools {
             if let size = poolStorage(pool) {
@@ -110,21 +131,28 @@ enum ExternalSSDParsing {
                 if totalOverflow || freeOverflow { complete = false }
                 else { total = newTotal; free = newFree; counted = true }
             } else { complete = false }
-            for volume in pool["Volumes"] as? [[String: Any]] ?? [] {
-                guard let id = volume["DeviceIdentifier"] as? String, seen.insert(id).inserted else { continue }
-                let detail = details[id]
+            guard let members = pool["Volumes"] as? [[String: Any]] else { mountsComplete = false; continue }
+            for volume in members {
+                guard let id = volume["DeviceIdentifier"] as? String else { mountsComplete = false; continue }
+                guard seen.insert(id).inserted else { continue }
+                let detail = knownDetail(id)
                 volumes.append(ExternalSSDVolume(id: id,
                     name: (detail?["VolumeName"] as? String) ?? (volume["Name"] as? String) ?? id,
                     mountPoint: mount(detail?["MountPoint"]), isWritable: detail?["Writable"] as? Bool))
             }
         }
         for candidate in candidates {
-            guard let id = candidate["DeviceIdentifier"] as? String else { continue }
-            if isAPFS(candidate) { if !apfsAvailable || pools.isEmpty { complete = false }; continue }
-            guard let detail = details[id] else { complete = false; continue }
-            if isAPFS(detail) { if !apfsAvailable || pools.isEmpty { complete = false }; continue }
-            guard isUserFilesystem(detail), seen.insert(id).inserted else { continue }
+            guard let id = candidate["DeviceIdentifier"] as? String else { mountsComplete = false; continue }
+            guard let detail = knownDetail(id) else { complete = false; continue }
+            if isAPFS(candidate) || isAPFS(detail) {
+                if !apfsAvailable || !pools.contains(where: { storeIDs($0).contains(id) }) {
+                    complete = false
+                    mountsComplete = false
+                }
+                continue
+            }
             let path = mount(detail["MountPoint"])
+            guard isUserFilesystem(detail) || path != nil, seen.insert(id).inserted else { continue }
             volumes.append(ExternalSSDVolume(id: id,
                 name: (detail["VolumeName"] as? String) ?? (candidate["VolumeName"] as? String) ?? id,
                 mountPoint: path, isWritable: detail["Writable"] as? Bool))
@@ -134,7 +162,7 @@ enum ExternalSSDParsing {
             if totalOverflow || freeOverflow { complete = false }
             else { total = newTotal; free = newFree; counted = true }
         }
-        return (volumes, complete && counted ? SSDSnapshot(totalBytes: total, freeBytes: free) : nil)
+        return (volumes, complete && counted ? SSDSnapshot(totalBytes: total, freeBytes: free) : nil, mountsComplete)
     }
 
     static func smart(_ value: Any?) -> Bool? {
@@ -167,33 +195,9 @@ enum ExternalSSDParsing {
     }
 }
 
-private enum ExternalDiskutil {
+enum ExternalDiskutil {
     static func plist(_ arguments: [String]) throws -> [String: Any] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
-        process.arguments = arguments
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        do { try process.run() } catch { throw SSDHealthReaderError.commandFailed(error.localizedDescription) }
-        // Drain stdout and stderr concurrently before waiting: diskutil's APFS plist can exceed a pipe buffer,
-        // and keeping stderr separate prevents warning lines from corrupting plist parsing.
-        let group = DispatchGroup()
-        var errorData = Data()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errorData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
-        }
-        let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        group.wait()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            let message = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let fallback = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw SSDHealthReaderError.commandFailed((message?.isEmpty == false ? message : fallback) ?? "diskutil failed")
-        }
+        let data = try DiskutilRunner.run(arguments)
         guard let plist = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
             throw SSDHealthReaderError.commandFailed("Invalid diskutil plist")
         }
@@ -201,7 +205,7 @@ private enum ExternalDiskutil {
     }
 }
 
-private struct ExternalRegistry {
+struct ExternalRegistry {
     let id: UInt64
     let vendor: String?
     let product: String?
@@ -245,40 +249,63 @@ private struct ExternalRegistry {
 
 extension SSDHealthReader {
     public func readExternalDisks() throws -> [ExternalSSDHealthReport] {
-        let listing = try ExternalDiskutil.plist(["list", "-plist", "external", "physical"])
-        let apfs = try? ExternalDiskutil.plist(["apfs", "list", "-plist"])
-        return ExternalSSDParsing.disks(listing).compactMap { disk in
-            guard let before = ExternalRegistry.read(disk),
-                  let info = try? ExternalDiskutil.plist(["info", "-plist", disk]),
-                  ExternalSSDParsing.eligible(info) else { return nil }
-            let pools = (apfs.map(ExternalSSDParsing.pools) ?? []).filter { pool in
-                ExternalSSDParsing.storeIDs(pool).contains { $0 == disk || $0.hasPrefix(disk + "s") }
+        try readExternalDisks(plist: ExternalDiskutil.plist, registry: ExternalRegistry.read)
+    }
+
+    static func volumeInventory(for disk: String, listing: [String: Any], apfs: [String: Any]?,
+                                plist: ([String]) throws -> [String: Any])
+        -> (volumes: [ExternalSSDVolume], storage: SSDSnapshot?, mountsComplete: Bool) {
+        let pools = (apfs.map(ExternalSSDParsing.pools) ?? []).filter { pool in
+            ExternalSSDParsing.storeIDs(pool).contains { $0 == disk || $0.hasPrefix(disk + "s") }
+        }
+        let candidates = ExternalSSDParsing.candidates(listing, disk: disk)
+        let apfsVolumes = pools.flatMap { $0["Volumes"] as? [[String: Any]] ?? [] }
+        let identifiers = Set((candidates + apfsVolumes).compactMap { $0["DeviceIdentifier"] as? String })
+        var details: [String: [String: Any]] = [:]
+        var filesystemStorage: [String: SSDSnapshot] = [:]
+        for identifier in identifiers {
+            guard let detail = try? plist(["info", "-plist", identifier]),
+                  detail["DeviceIdentifier"] as? String == identifier else { continue }
+            details[identifier] = detail
+            guard let mount = ExternalSSDParsing.mount(detail["MountPoint"]),
+                  ExternalSSDParsing.isUserFilesystem(detail) else { continue }
+            var fs = statfs()
+            if statfs(mount, &fs) == 0 {
+                filesystemStorage[identifier] = SSDSnapshot(
+                    totalBytes: UInt64(fs.f_blocks) * UInt64(fs.f_bsize),
+                    freeBytes: UInt64(fs.f_bavail) * UInt64(fs.f_bsize))
             }
-            let candidates = ExternalSSDParsing.candidates(listing, disk: disk)
-            let apfsVolumes = pools.flatMap { $0["Volumes"] as? [[String: Any]] ?? [] }
-            let identifiers = Set((candidates + apfsVolumes).compactMap { $0["DeviceIdentifier"] as? String })
-            var details: [String: [String: Any]] = [:]
-            var filesystemStorage: [String: SSDSnapshot] = [:]
-            for identifier in identifiers {
-                guard let detail = try? ExternalDiskutil.plist(["info", "-plist", identifier]) else { continue }
-                details[identifier] = detail
-                guard let mount = ExternalSSDParsing.mount(detail["MountPoint"]),
-                      ExternalSSDParsing.isUserFilesystem(detail) else { continue }
-                var fs = statfs()
-                if statfs(mount, &fs) == 0 {
-                    filesystemStorage[identifier] = SSDSnapshot(
-                        totalBytes: UInt64(fs.f_blocks) * UInt64(fs.f_bsize),
-                        freeBytes: UInt64(fs.f_bavail) * UInt64(fs.f_bsize))
-                }
+        }
+        return ExternalSSDParsing.summarize(pools: pools, candidates: candidates,
+            details: details, filesystemStorage: filesystemStorage, apfsAvailable: apfs != nil)
+    }
+
+    func readExternalDisks(plist: ([String]) throws -> [String: Any],
+                           registry: (String) -> ExternalRegistry?) throws -> [ExternalSSDHealthReport] {
+        let listing = try plist(["list", "-plist", "external", "physical"])
+        let disks = ExternalSSDParsing.disks(listing)
+        guard !disks.isEmpty else { return [] }
+        let apfs = try? plist(["apfs", "list", "-plist"])
+        return try disks.compactMap { disk in
+            guard let before = registry(disk) else { return nil }
+            let info: [String: Any]
+            do { info = try plist(["info", "-plist", disk]) }
+            catch {
+                // A hot-unplug is normal, but a failed probe of an attached disk is not an empty inventory.
+                guard registry(disk)?.id == before.id else { return nil }
+                throw error
             }
-            let summary = ExternalSSDParsing.summarize(pools: pools, candidates: candidates,
-                details: details, filesystemStorage: filesystemStorage, apfsAvailable: apfs != nil)
+            guard ExternalSSDParsing.eligible(info) else { return nil }
+            let summary = Self.volumeInventory(for: disk, listing: listing, apfs: apfs, plist: plist)
             let model = info["MediaName"] as? String ?? info["DeviceName"] as? String
             let diskInfo = SSDHealthDiskInfo(model: model, mediaType: info["SolidState"] as? Bool == true ? "SSD" : nil, protocolName: info["BusProtocol"] as? String, capacityBytes: (info["TotalSize"] as? NSNumber)?.uint64Value, smartStatus: ExternalSSDParsing.smart(info["SMARTStatus"]))
             let name = [before.vendor, before.product].compactMap { $0 }.joined(separator: " ")
             let health = snapshot(deviceIdentifier: disk, diskInfo: diskInfo)
-            guard ExternalRegistry.read(disk)?.id == before.id else { return nil }
-            return ExternalSSDHealthReport(id: "\(before.id):\(disk)", deviceIdentifier: disk, displayName: name.isEmpty ? (model ?? disk) : name, health: health, volumes: summary.volumes, usbLinkMbps: before.speed, isWritable: info["Writable"] as? Bool, storage: summary.storage, ioStatistics: before.ioStatistics)
+            guard registry(disk)?.id == before.id else { return nil }
+            return ExternalSSDHealthReport(id: "\(before.id):\(disk)", deviceIdentifier: disk,
+                displayName: name.isEmpty ? (model ?? disk) : name, health: health, volumes: summary.volumes,
+                usbLinkMbps: before.speed, isWritable: info["Writable"] as? Bool, storage: summary.storage,
+                ioStatistics: before.ioStatistics, hasCompleteMountInventory: summary.mountsComplete)
         }
     }
 }

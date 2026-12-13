@@ -15,10 +15,21 @@ public enum HistoryStoreError: Error, LocalizedError {
     }
 }
 
+public struct TaskLoadSummary: Sendable {
+    public struct Metric: Equatable, Sendable {
+        public let avg: Double?
+        public let max: Double?
+    }
+
+    public let samples: Int
+    public let cpuPercent, memoryUsedBytes, swapUsedBytes: Metric
+    public let networkDownloadBps, networkUploadBps, diskReadBps, diskWriteBps: Metric
+}
+
 public actor HistoryStore {
     private let database: OpaquePointer
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let currentSchemaVersion = 3
+    private static let currentSchemaVersion = 4
 
     public init(url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -49,8 +60,9 @@ public actor HistoryStore {
             timestamp, cpu_percent, gpu_percent, memory_used_bytes,
             swap_used_bytes, memory_pressure,
             network_download_bps, network_upload_bps,
-            disk_read_bps, disk_write_bps, thermal_state
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            disk_read_bps, disk_write_bps, thermal_state,
+            cpu_valid, memory_valid, swap_valid, network_valid, disk_valid
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
@@ -70,6 +82,12 @@ public actor HistoryStore {
         sqlite3_bind_double(statement, 9, sample.disk.downloadBytesPerSecond)
         sqlite3_bind_double(statement, 10, sample.disk.uploadBytesPerSecond)
         bind(sample.thermalState.rawValue, to: 11, in: statement)
+        let available = sample.availability
+        sqlite3_bind_int(statement, 12, available.cpu ? 1 : 0)
+        sqlite3_bind_int(statement, 13, available.memory ? 1 : 0)
+        sqlite3_bind_int(statement, 14, available.swap ? 1 : 0)
+        sqlite3_bind_int(statement, 15, available.network ? 1 : 0)
+        sqlite3_bind_int(statement, 16, available.disk ? 1 : 0)
         try stepDone(statement)
     }
 
@@ -80,8 +98,8 @@ public actor HistoryStore {
             let sql = """
             INSERT OR REPLACE INTO process_samples (
                 timestamp, group_key, display_name, explanation, category,
-                cpu_percent, resident_bytes, process_count
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                cpu_percent, resident_bytes, process_count, resident_rss_bytes, phys_footprint_bytes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """
             let statement = try prepare(sql)
             defer { sqlite3_finalize(statement) }
@@ -97,6 +115,12 @@ public actor HistoryStore {
                 sqlite3_bind_double(statement, 6, sample.cpuPercent)
                 sqlite3_bind_int64(statement, 7, Int64(clamping: sample.residentBytes))
                 sqlite3_bind_int(statement, 8, Int32(sample.processCount))
+                if let rss = sample.residentRSSBytes {
+                    sqlite3_bind_int64(statement, 9, Int64(clamping: rss))
+                }
+                if let footprint = sample.physicalFootprintBytes {
+                    sqlite3_bind_int64(statement, 10, Int64(clamping: footprint))
+                }
                 try stepDone(statement)
             }
             try execute("COMMIT;")
@@ -328,11 +352,29 @@ public actor HistoryStore {
         try stepDone(statement)
     }
 
+    // Both chart buckets and raw task reports aggregate the same nullable inputs.
+    // COUNT(*) still counts observations, including intervals with no usable metrics.
+    private static let measuredSamples = """
+        WITH measured AS (
+            SELECT timestamp, gpu_percent,
+                CASE WHEN cpu_valid THEN cpu_percent END AS cpu_percent,
+                CASE WHEN memory_valid THEN memory_used_bytes END AS memory_used_bytes,
+                CASE WHEN memory_valid THEN memory_pressure END AS memory_pressure,
+                CASE WHEN swap_valid THEN swap_used_bytes END AS swap_used_bytes,
+                CASE WHEN network_valid THEN network_download_bps END AS network_download_bps,
+                CASE WHEN network_valid THEN network_upload_bps END AS network_upload_bps,
+                CASE WHEN disk_valid THEN disk_read_bps END AS disk_read_bps,
+                CASE WHEN disk_valid THEN disk_write_bps END AS disk_write_bps
+            FROM system_samples
+        )
+        """
+
     public func loadSystemHistory(since: Date, until: Date, maxPoints: Int) throws -> [HistoryPoint] {
         let safeMaxPoints = max(maxPoints, 1)
         let span = max(until.timeIntervalSince(since), 1)
         let bucketWidth = max(span / Double(safeMaxPoints), 1)
         let sql = """
+        \(Self.measuredSamples)
         SELECT
             MIN(CAST((timestamp - ?) / ? AS INTEGER), ? - 1) AS bucket,
             AVG(cpu_percent), AVG(gpu_percent), AVG(memory_used_bytes),
@@ -340,7 +382,7 @@ public actor HistoryStore {
             MAX(CASE memory_pressure WHEN 'critical' THEN 2 WHEN 'warning' THEN 1 ELSE 0 END),
             AVG(network_download_bps), AVG(network_upload_bps),
             AVG(disk_read_bps), AVG(disk_write_bps)
-        FROM system_samples
+        FROM measured
         WHERE timestamp >= ? AND timestamp <= ?
         GROUP BY bucket
         ORDER BY bucket ASC;
@@ -372,12 +414,44 @@ public actor HistoryStore {
                     networkDownloadBytesPerSecond: sqlite3_column_double(statement, 6),
                     networkUploadBytesPerSecond: sqlite3_column_double(statement, 7),
                     diskReadBytesPerSecond: sqlite3_column_double(statement, 8),
-                    diskWriteBytesPerSecond: sqlite3_column_double(statement, 9)
+                    diskWriteBytesPerSecond: sqlite3_column_double(statement, 9),
+                    availability: .init(cpu: sqlite3_column_type(statement, 1) != SQLITE_NULL,
+                                        memory: sqlite3_column_type(statement, 3) != SQLITE_NULL,
+                                        network: sqlite3_column_type(statement, 6) != SQLITE_NULL,
+                                        disk: sqlite3_column_type(statement, 8) != SQLITE_NULL,
+                                        swap: sqlite3_column_type(statement, 4) != SQLITE_NULL)
                 )
             )
         }
         try checkLastStep(statement)
         return points
+    }
+
+    /// Chart buckets average away short peaks. Task reports aggregate the raw rows instead.
+    public func loadTaskSummary(since: Date, until: Date) throws -> TaskLoadSummary {
+        let statement = try prepare("""
+        \(Self.measuredSamples)
+        SELECT COUNT(*), AVG(cpu_percent), MAX(cpu_percent),
+            AVG(memory_used_bytes), MAX(memory_used_bytes), AVG(swap_used_bytes), MAX(swap_used_bytes),
+            AVG(network_download_bps), MAX(network_download_bps), AVG(network_upload_bps), MAX(network_upload_bps),
+            AVG(disk_read_bps), MAX(disk_read_bps), AVG(disk_write_bps), MAX(disk_write_bps)
+        FROM measured WHERE timestamp >= ? AND timestamp <= ?;
+        """)
+        defer { sqlite3_finalize(statement) }
+        bind(since, to: 1, in: statement)
+        bind(until, to: 2, in: statement)
+        guard sqlite3_step(statement) == SQLITE_ROW else {
+            throw HistoryStoreError.sqlite(message: String(cString: sqlite3_errmsg(database)))
+        }
+        func value(_ index: Int32) -> Double? {
+            sqlite3_column_type(statement, index) == SQLITE_NULL ? nil : sqlite3_column_double(statement, index)
+        }
+        func metric(_ index: Int32) -> TaskLoadSummary.Metric {
+            .init(avg: value(index), max: value(index + 1))
+        }
+        return TaskLoadSummary(samples: Int(sqlite3_column_int64(statement, 0)),
+            cpuPercent: metric(1), memoryUsedBytes: metric(3), swapUsedBytes: metric(5),
+            networkDownloadBps: metric(7), networkUploadBps: metric(9), diskReadBps: metric(11), diskWriteBps: metric(13))
     }
 
     public func loadTaskMarkers(since: Date, until: Date) throws -> [TaskMarker] {
@@ -446,7 +520,8 @@ public actor HistoryStore {
 
         let sql = """
         SELECT group_key, MAX(display_name), MAX(explanation), MAX(category),
-               SUM(cpu_percent) / ?, MAX(resident_bytes), MAX(process_count)
+               SUM(cpu_percent) / ?, MAX(resident_bytes), MAX(process_count),
+               MAX(resident_rss_bytes), MAX(phys_footprint_bytes)
         FROM process_samples
         WHERE timestamp >= ? AND timestamp <= ?
         GROUP BY group_key
@@ -478,7 +553,11 @@ public actor HistoryStore {
                     category: category,
                     cpuPercent: sqlite3_column_double(statement, 4),
                     residentBytes: UInt64(max(sqlite3_column_int64(statement, 5), 0)),
-                    processCount: Int(sqlite3_column_int(statement, 6))
+                    processCount: Int(sqlite3_column_int(statement, 6)),
+                    residentRSSBytes: sqlite3_column_type(statement, 7) == SQLITE_NULL
+                        ? nil : UInt64(clamping: sqlite3_column_int64(statement, 7)),
+                    physicalFootprintBytes: sqlite3_column_type(statement, 8) == SQLITE_NULL
+                        ? nil : UInt64(clamping: sqlite3_column_int64(statement, 8))
                 )
             )
         }
@@ -569,6 +648,20 @@ public actor HistoryStore {
             }
             if !columns.contains("gpu_percent") {
                 try execute(on: database, sql: "ALTER TABLE system_samples ADD COLUMN gpu_percent REAL;")
+            }
+            // Earlier versions did not record validity. Preserve their existing values, including
+            // genuine zeros. A legacy process ranking value, however, cannot be labeled RSS.
+            for name in ["cpu_valid", "memory_valid", "swap_valid", "network_valid", "disk_valid"]
+                where !columns.contains(name) {
+                try execute(on: database, sql: "ALTER TABLE system_samples ADD COLUMN \(name) INTEGER NOT NULL DEFAULT 1;")
+            }
+            if !columns.contains("swap_used_bytes") {
+                // A direct pre-v2 upgrade had no swap measurement at all.
+                try execute(on: database, sql: "UPDATE system_samples SET swap_valid = 0;")
+            }
+            let processColumns = tableColumns(on: database, table: "process_samples")
+            for name in ["resident_rss_bytes", "phys_footprint_bytes"] where !processColumns.contains(name) {
+                try execute(on: database, sql: "ALTER TABLE process_samples ADD COLUMN \(name) INTEGER;")
             }
             if version < currentSchemaVersion {
                 try execute(on: database, sql: "PRAGMA user_version = \(currentSchemaVersion);")

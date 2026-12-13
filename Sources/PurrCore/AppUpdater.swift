@@ -31,7 +31,7 @@ final class AppUpdater: ObservableObject {
         let rawSHA = info?["GitCommitSHA"] as? String
         self.localCommitSHA = CommitUpdateEvaluator.normalizeSHA(rawSHA)
         self.localShortSHA = localCommitSHA.map(CommitUpdateEvaluator.shortSHA) ?? "dev"
-        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.8.0"
+        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.9.0"
 
         startPeriodicChecks()
     }
@@ -58,7 +58,7 @@ final class AppUpdater: ObservableObject {
 
     func checkIfStale() {
         guard UserDefaults.standard.bool(forKey: AppDefaults.autoCheckUpdates) else { return }
-        guard !isBusy, availableCandidate == nil else { return }
+        guard !isBusy else { return }
         let lastCheck = UserDefaults.standard.double(forKey: Self.lastCheckDefaultsKey)
         let elapsed = Date().timeIntervalSince1970 - lastCheck
         if elapsed >= 900 {
@@ -91,7 +91,7 @@ final class AppUpdater: ObservableObject {
             while !Task.isCancelled {
                 guard let self else { return }
                 if UserDefaults.standard.bool(forKey: AppDefaults.autoCheckUpdates) {
-                    await self.performCheck(manual: false)
+                    self.checkForUpdates(manual: false)
                 }
                 try? await Task.sleep(nanoseconds: UInt64(Self.checkIntervalSeconds * 1_000_000_000))
             }
@@ -108,20 +108,29 @@ final class AppUpdater: ObservableObject {
     }
 
     private func performCheck(manual: Bool) async {
+        guard case .checking = state else { return }
         let session = makeSession()
         defer { session.invalidateAndCancel() }
 
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastCheckDefaultsKey)
 
         let headCommit = await fetchHeadCommit(session: session)
-        let manifest = await fetchLatestManifest(session: session)
+        await resolveOffer(for: headCommit, session: session, manual: manual)
+    }
 
-        if headCommit == nil && manifest == nil {
-            if manual {
-                state = .failed(tr("Не удалось связаться с GitHub для проверки обновлений."))
+    private func resolveOffer(for headCommit: GitHubCommitHeadPayload?, session: URLSession, manual: Bool) async {
+        let manifest: CommitBuildManifest?
+        do {
+            if let head = headCommit?.sha, !CommitUpdateEvaluator.isSameCommit(head, localCommitSHA) {
+                manifest = try await fetchLatestManifest(session: session)
             } else {
-                state = .idle
+                manifest = nil
             }
+        } catch is DecodingError {
+            state = .failed(tr("Некорректные данные сборки. Обновление отклонено."))
+            return
+        } catch {
+            state = manual ? .failed(tr("Не удалось связаться с GitHub для проверки обновлений.")) : .idle
             return
         }
 
@@ -135,8 +144,16 @@ final class AppUpdater: ObservableObject {
         switch resolution {
         case .upToDate(let sha):
             state = .upToDate(shortSHA: CommitUpdateEvaluator.shortSHA(sha))
-        case .buildInProgress(let headSHA):
+        case .headUnavailable:
+            state = manual ? .failed(tr("Не удалось связаться с GitHub для проверки обновлений.")) : .idle
+        case .buildInProgress(let headSHA), .noBuildForHead(let headSHA):
             state = .buildPending(shortSHA: CommitUpdateEvaluator.shortSHA(headSHA))
+        case .unsupportedArchitecture:
+            state = .failed(tr("Сборка несовместима с архитектурой этого Mac."))
+        case .rejectedManifest:
+            state = .failed(tr("Некорректные данные сборки. Обновление отклонено."))
+        case .localCommitUnknown:
+            state = .failed(tr("Не удалось определить коммит установленной сборки."))
         case .updateAvailable(let candidate):
             state = .available(candidate)
         }
@@ -158,22 +175,40 @@ final class AppUpdater: ObservableObject {
         return try? JSONDecoder().decode(GitHubCommitHeadPayload.self, from: data)
     }
 
-    private func fetchLatestManifest(session: URLSession) async -> CommitBuildManifest? {
+    private func fetchLatestManifest(session: URLSession) async throws -> CommitBuildManifest? {
         let cacheBuster = Int(Date().timeIntervalSince1970)
         guard let url = URL(string: "https://github.com/\(Self.repository)/releases/download/latest-main/latest-main.json?t=\(cacheBuster)") else {
-            return nil
+            throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.setValue("PurrCore/\(localVersion)", forHTTPHeaderField: "User-Agent")
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse,
               let finalURL = http.url,
               CommitUpdateEvaluator.isTrustedGitHubURL(finalURL)
         else {
-            return nil
+            throw URLError(.badServerResponse)
         }
-        return try? JSONDecoder().decode(CommitBuildManifest.self, from: data)
+        if http.statusCode == 404 { return nil }
+        guard (200..<300).contains(http.statusCode) else { throw URLError(.badServerResponse) }
+        return try JSONDecoder().decode(CommitBuildManifest.self, from: data)
+    }
+
+    // The rolling release can lag main both while an offer sits in the menu and during download.
+    private func stillCurrent(_ candidate: CommitUpdateCandidate, session: URLSession) async -> Bool {
+        let latest = await fetchHeadCommit(session: session)
+        guard let head = CommitUpdateEvaluator.normalizeSHA(latest?.sha) else {
+            state = .failed(tr("Не удалось связаться с GitHub для проверки обновлений."))
+            return false
+        }
+        guard candidate.matchesTargetCommit(head) else {
+            // The replacement may already be published. Re-evaluate, but never
+            // install a different commit without a new click.
+            state = .checking
+            await resolveOffer(for: latest, session: session, manual: true)
+            return false
+        }
+        return true
     }
 
     private func performInstall(candidate: CommitUpdateCandidate) async {
@@ -185,7 +220,7 @@ final class AppUpdater: ObservableObject {
         let parentDir = targetAppURL.deletingLastPathComponent()
         guard FileManager.default.isWritableFile(atPath: parentDir.path) else {
             NSWorkspace.shared.open(candidate.commitURL)
-            state = .failed(tr("Нет прав на запись в %@. Перенеси PurrCore.app в /Applications.", parentDir.path))
+            state = .failed(tr("Нет прав на запись в папку приложения. Перенеси PurrCore.app в /Applications."))
             return
         }
         guard CommitUpdateEvaluator.isTrustedGitHubURL(candidate.downloadURL) else {
@@ -195,6 +230,7 @@ final class AppUpdater: ObservableObject {
 
         let session = makeSession()
         defer { session.invalidateAndCancel() }
+        guard await stillCurrent(candidate, session: session) else { return }
 
         let stagingDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("purrcore-update-\(UUID().uuidString)", isDirectory: true)
@@ -215,13 +251,10 @@ final class AppUpdater: ObservableObject {
                 return
             }
 
-            if let expectedSHA256 = candidate.expectedSHA256 {
-                let actualSHA256 = CommitUpdateEvaluator.sha256Hex(of: zipData)
-                guard actualSHA256 == expectedSHA256 else {
-                    try? FileManager.default.removeItem(at: stagingDir)
-                    state = .failed(tr("Контрольная сумма SHA-256 архива не совпала."))
-                    return
-                }
+            guard CommitUpdateEvaluator.sha256Hex(of: zipData) == candidate.expectedSHA256 else {
+                try? FileManager.default.removeItem(at: stagingDir)
+                state = .failed(tr("Контрольная сумма SHA-256 архива не совпала."))
+                return
             }
 
             state = .installing(progressText: tr("Проверяю подпись и распаковываю…"))
@@ -247,16 +280,28 @@ final class AppUpdater: ObservableObject {
                 return
             }
 
-            if let embeddedSHA = CommitUpdateEvaluator.normalizeSHA(plist["GitCommitSHA"] as? String),
-               !CommitUpdateEvaluator.isSameCommit(embeddedSHA, candidate.targetSHA)
-            {
+            guard candidate.matchesTargetCommit(plist["GitCommitSHA"] as? String) else {
                 try? FileManager.default.removeItem(at: stagingDir)
                 state = .failed(tr("Хеш коммита внутри сборки не совпадает с ожидаемым."))
                 return
             }
 
-            _ = try? await runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
+            #if arch(arm64)
+            let requiredArch = NSBundleExecutableArchitectureARM64
+            #else
+            let requiredArch = NSBundleExecutableArchitectureX86_64
+            #endif
+            guard Bundle(url: extractedApp)?.executableArchitectures?.contains(NSNumber(value: requiredArch)) == true else {
+                try? FileManager.default.removeItem(at: stagingDir)
+                state = .failed(tr("Сборка несовместима с архитектурой этого Mac."))
+                return
+            }
+            try? await runProcess("/usr/bin/xattr", arguments: ["-cr", extractedApp.path])
             try await runProcess("/usr/bin/codesign", arguments: ["--verify", "--deep", "--strict", extractedApp.path])
+            guard await stillCurrent(candidate, session: session) else {
+                try? FileManager.default.removeItem(at: stagingDir)
+                return
+            }
 
             state = .installing(progressText: tr("Перезапускаю обновлённый PurrCore…"))
             await AppServices.shared.model.prepareForTermination()
@@ -273,44 +318,22 @@ final class AppUpdater: ObservableObject {
             if AppServices.shared.model.hasPreparedForTermination {
                 AppServices.shared.model.cancelTerminationPreparation()
             }
-            state = .failed(tr("Ошибка обновления: %@", error.localizedDescription))
+            switch error {
+            case UpdateHelper.Failure.timeout:
+                state = .failed(tr("Время ожидания утилиты обновления истекло."))
+            case let UpdateHelper.Failure.exited(status):
+                state = .failed(tr("Утилита обновления завершилась с кодом %@.", String(status)))
+            default:
+                state = .failed(tr("Не удалось подготовить обновление. Проверьте подключение и права на запись."))
+            }
         }
     }
 
-    @discardableResult
-    /// Helpers run off the main actor so a slow `ditto` or `codesign` cannot freeze the menu bar.
-    private func runProcess(_ launchPath: String, arguments: [String]) async throws -> String {
+    /// Run bounded helpers off the main actor.
+    private func runProcess(_ launchPath: String, arguments: [String]) async throws {
         try await Task.detached(priority: .userInitiated) {
-            try Self.runProcessSync(launchPath, arguments: arguments)
+            try UpdateHelper.run(launchPath, arguments: arguments)
         }.value
-    }
-
-    private nonisolated static func runProcessSync(_ launchPath: String, arguments: [String]) throws -> String {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: launchPath)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        // Drain while the child runs (a full pipe would otherwise block it forever) and cap the
-        // wait so a wedged helper cannot freeze the main actor indefinitely.
-        let watchdog = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 180, execute: watchdog)
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        watchdog.cancel()
-        let output = String(data: data, encoding: .utf8) ?? ""
-        guard process.terminationStatus == 0 else {
-            throw NSError(
-                domain: "PurrCoreUpdater",
-                code: Int(process.terminationStatus),
-                userInfo: [NSLocalizedDescriptionKey: output.trimmingCharacters(in: .whitespacesAndNewlines)]
-            )
-        }
-        return output
     }
 
     private func launchDetachedSwapAndRelaunch(

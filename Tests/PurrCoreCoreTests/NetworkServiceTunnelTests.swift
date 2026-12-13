@@ -117,11 +117,15 @@ final class NetworkServiceTunnelTests: XCTestCase {
     }
 
     func testRelativeConfigUsesAgentsWorkingDirectoryAndNeverGuessesWhenMissing() throws {
-        let own = try XCTUnwrap(NetworkServiceTunnels.configPath("./config.yml", in: ServiceProcess(pid: getpid())))
+        var process = NetworkServicesInspector.process(pid: getpid())
+        let own = try XCTUnwrap(NetworkServiceTunnels.configPath("./config.yml", in: process))
         XCTAssertTrue(own.hasPrefix("/"))
         XCTAssertTrue(own.hasSuffix("/config.yml"))
         XCTAssertFalse(own.contains("/./"))
         XCTAssertNil(NetworkServiceTunnels.configPath("config.yml", in: ServiceProcess()))
+        XCTAssertNil(NetworkServiceTunnels.configPath("config.yml", in: ServiceProcess(pid: getpid())))
+        process.startTime = (process.startTime ?? 0) + 1
+        XCTAssertNil(NetworkServiceTunnels.configPath("config.yml", in: process))
     }
 
     func testConfigReadIsBoundedAndRefusesSymlinksTraversalAndNonYAML() throws {

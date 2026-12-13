@@ -29,6 +29,28 @@ public struct SmartAlertEvent: Equatable, Sendable {
     }
 }
 
+/// Only consecutive observations count, never a UI or hardware refresh between samples.
+public struct SustainedLoadStreak: Sendable {
+    private var start: Date?
+    private var lastSample: Date?
+
+    public init() {}
+
+    public var duration: TimeInterval {
+        guard let start, let lastSample else { return 0 }
+        return lastSample.timeIntervalSince(start)
+    }
+
+    public mutating func observe(_ isHigh: Bool, at now: Date) {
+        guard isHigh else { self = Self(); return }
+        if let lastSample, !(0...5).contains(now.timeIntervalSince(lastSample)) {
+            start = nil
+        }
+        start = start ?? now
+        lastSample = now
+    }
+}
+
 public struct SmartAlertTracker: Sendable {
     public static let highCPUThresholdPercent: Double = 85.0
     public static let highCPUDurationsSeconds: TimeInterval = 180.0
@@ -36,7 +58,7 @@ public struct SmartAlertTracker: Sendable {
     public static let defaultCooldownSeconds: TimeInterval = 1_800.0
 
     public var cooldownSeconds: TimeInterval
-    private var highCPUSince: Date?
+    private var highCPU = SustainedLoadStreak()
     private var lastFiredAt: [SmartAlertKind: Date] = [:]
 
     public init(cooldownSeconds: TimeInterval = SmartAlertTracker.defaultCooldownSeconds) {
@@ -44,8 +66,12 @@ public struct SmartAlertTracker: Sendable {
     }
 
     public mutating func reset() {
-        highCPUSince = nil
+        resetSustainedStreaks()
         lastFiredAt.removeAll()
+    }
+
+    public mutating func resetSustainedStreaks() {
+        highCPU = SustainedLoadStreak()
     }
 
     public mutating func evaluate(
@@ -56,7 +82,7 @@ public struct SmartAlertTracker: Sendable {
         var events: [SmartAlertEvent] = []
 
         // 1. Critical memory pressure
-        if snapshot.memory.pressure == .critical, canFire(.criticalMemory, at: now) {
+        if snapshot.availability.memory, snapshot.memory.pressure == .critical, canFire(.criticalMemory, at: now) {
             let leader = snapshot.processes.max(by: { $0.residentBytes < $1.residentBytes })
             lastFiredAt[.criticalMemory] = now
             events.append(
@@ -84,24 +110,17 @@ public struct SmartAlertTracker: Sendable {
         }
 
         // 3. Sustained high CPU (>= 85% for 3 continuous minutes)
-        if snapshot.cpuPercent >= Self.highCPUThresholdPercent {
-            let start = highCPUSince ?? now
-            highCPUSince = start
-            if now.timeIntervalSince(start) >= Self.highCPUDurationsSeconds,
-               canFire(.sustainedHighCPU, at: now)
-            {
-                let leader = snapshot.processes.max(by: { $0.cpuPercent < $1.cpuPercent })
-                lastFiredAt[.sustainedHighCPU] = now
-                events.append(
-                    SmartAlertEvent(
-                        kind: .sustainedHighCPU,
-                        topProcessName: leader?.displayName,
-                        topProcessCPUPercent: leader?.cpuPercent
-                    )
+        highCPU.observe(snapshot.availability.cpu && snapshot.cpuPercent >= Self.highCPUThresholdPercent, at: now)
+        if highCPU.duration >= Self.highCPUDurationsSeconds, canFire(.sustainedHighCPU, at: now) {
+            let leader = snapshot.processes.max(by: { $0.cpuPercent < $1.cpuPercent })
+            lastFiredAt[.sustainedHighCPU] = now
+            events.append(
+                SmartAlertEvent(
+                    kind: .sustainedHighCPU,
+                    topProcessName: leader?.displayName,
+                    topProcessCPUPercent: leader?.cpuPercent
                 )
-            }
-        } else {
-            highCPUSince = nil
+            )
         }
 
         // 4. Low SSD free space (< 15 GiB)
