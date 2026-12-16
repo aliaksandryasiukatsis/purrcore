@@ -487,6 +487,12 @@ public actor SystemSampler {
         return statistics
     }
 
+    // Use a dedicated sampler so these reads cannot affect the app's rate baseline.
+    package func usedMemoryBytes() -> UInt64? {
+        let reading = sampleMemory()
+        return reading.valid ? reading.snapshot.usedBytes : nil
+    }
+
     private func sampleMemory() -> (snapshot: MemorySnapshot, valid: Bool, swapValid: Bool) {
         let statistics = Self.vmStatistics(hostPort: hostPort)
         let timestamp = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)) / 1_000_000_000

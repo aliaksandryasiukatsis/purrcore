@@ -181,6 +181,9 @@ struct PurrCoreCLI {
         guard let command = arguments.first else { throw CLIError.usage("не указана команда") }
 
         switch command {
+        case "under-load":
+            return await MacUnderLoad.run(Array(arguments.dropFirst()))
+
         case "live":
             let sampler = SystemSampler()
             _ = await sampler.sample(includeProcesses: true)
@@ -622,6 +625,7 @@ struct PurrCoreCLI {
     private static func printUsage() {
         let usage = """
         Использование:
+          purrcorectl under-load --pairs 1…10 -- /absolute/executable [args…]
           purrcorectl live
           purrcorectl history [--range 1h|24h|7d] [--points N]
           purrcorectl top [--by cpu|memory] [--range 1h|24h|7d] [--limit N]

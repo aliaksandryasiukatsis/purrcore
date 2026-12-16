@@ -289,3 +289,102 @@ final class PurrCoreCLITests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/Preferences/purrcorectl.plist").path))
     }
 }
+
+extension PurrCoreCLITests {
+    private func comparison(_ input: String, _ command: [String], pairs: String = "1") throws
+      -> (status: Int32, stdout: Data, stderr: Data) {
+        let bin = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("purrcorectl")
+        // Give the interactive CLI a finite stdin without interpolating any shell input.
+        return try BoundedSubprocess().capture("/bin/sh",
+            ["-c", #"printf '%s' "$0" | "$@""#, input, bin.path, "under-load", "--pairs", pairs, "--"] + command,
+            timeout: 15, environment: ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "PATH": "/usr/bin:/bin"])
+    }
+
+    func testUnderLoadAlternatesWithoutHistoryOrPrivateOutput() throws {
+        let result = try comparison("A\nB\nB\nA\n",
+            ["/bin/sh", "-c", "echo SECRET; echo PRIVATE >&2; sleep 0.15"], pairs: "2")
+        XCTAssertEqual(result.status, 0)
+        let report = String(decoding: result.stdout, as: UTF8.self)
+        let rows = report.split(separator: "\n").filter { $0.hasPrefix("| ") }.dropFirst()
+        XCTAssertEqual(rows.map { $0.split(separator: "|")[1] }, [" A ", " B ", " B ", " A "])
+        XCTAssertTrue(report.contains("system-wide"))
+        XCTAssertTrue(report.contains("Smoke test only"))
+        XCTAssertTrue(report.contains("Elapsed change"))
+        for row in rows {
+            let cells = row.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            XCTAssertEqual(cells.count, 6)
+            for cell in cells.suffix(3) {
+                XCTAssertTrue(cell == "n/a" || (Double(cell) ?? -1) >= 0)
+            }
+        }
+        for secret in ["SECRET", "PRIVATE", home.path, "/bin/sh"] {
+            XCTAssertFalse(report.contains(secret))
+            XCTAssertFalse(String(decoding: result.stderr, as: UTF8.self).contains(secret))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: home.appendingPathComponent("Library/Application Support/PurrCore/history.sqlite3").path))
+    }
+
+    func testUnderLoadFailsClosed() throws {
+        for input in ["", "B\n", "A\n", "A\nA\n"] {
+            let result = try comparison(input, ["/usr/bin/true"])
+            XCTAssertEqual(result.status, 2)
+            XCTAssertTrue(result.stdout.isEmpty)
+        }
+        for pairs in ["0", "11", "1.5", "01", "-1"] {
+            XCTAssertEqual(try comparison("A\nB\n", ["/usr/bin/true"], pairs: pairs).status, 2)
+        }
+        XCTAssertEqual(try comparison("A\nB\n", ["true"]).status, 2)
+        XCTAssertEqual(try comparison("A\nB\n", []).status, 2)
+        let failed = try comparison("A\nB\n", ["/bin/sh", "-c", "exit 17"])
+        XCTAssertEqual(failed.status, 17)
+        XCTAssertTrue(failed.stdout.isEmpty)
+    }
+
+    func testUnderLoadSuppressesLaunchDiagnostics() throws {
+        let path = home.appendingPathComponent("PRIVATE_SENTINEL")
+        try Data("#!/missing/interpreter\n".utf8).write(to: path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        let result = try comparison("A\n", [path.path])
+        XCTAssertEqual(result.status, 2)
+        XCTAssertTrue(result.stdout.isEmpty)
+        let error = String(decoding: result.stderr, as: UTF8.self)
+        XCTAssertTrue(error.contains("Cannot launch command"))
+        XCTAssertFalse(error.contains("PRIVATE_SENTINEL"))
+    }
+
+    func testUnderLoadCancelsForegroundGroup() throws {
+        let cli = Process()
+        let input = Pipe(), output = Pipe()
+        cli.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("purrcorectl")
+        let marker = home.appendingPathComponent("pids")
+        cli.arguments = ["under-load", "--pairs", "1", "--", "/bin/sh", "-c",
+                         "sleep 5 & echo $$ $! > \"$0\"; wait", marker.path]
+        cli.standardInput = input
+        cli.standardOutput = output
+        cli.standardError = FileHandle.nullDevice
+        try cli.run()
+        defer { if cli.isRunning { cli.terminate() } }
+        input.fileHandleForWriting.write(Data("A\n".utf8))
+        try input.fileHandleForWriting.close()
+        var pids = [Int32]()
+        for _ in 0..<150 {
+            if let text = try? String(contentsOf: marker, encoding: .utf8) {
+                pids = text.split(whereSeparator: { $0.isWhitespace }).compactMap { Int32($0) }
+                if pids.count == 2 { break }
+            }
+            usleep(20_000)
+        }
+        XCTAssertEqual(pids.count, 2)
+        cli.terminate()
+        for _ in 0..<100 {
+            if !cli.isRunning && pids.allSatisfy({ kill($0, 0) != 0 }) { break }
+            usleep(20_000)
+        }
+        XCTAssertFalse(cli.isRunning)
+        XCTAssertTrue(pids.allSatisfy { kill($0, 0) != 0 })
+        if !cli.isRunning {
+            XCTAssertNotEqual(cli.terminationStatus, 0)
+            XCTAssertTrue(output.fileHandleForReading.readDataToEndOfFile().isEmpty)
+        }
+    }
+}

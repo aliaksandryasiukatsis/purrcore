@@ -6,6 +6,8 @@
 
 [Русский](README.ru.md) · English
 
+**[Mac Under Load](docs/mac-under-load.md)** · Does your Swift build slow down while a local model is running? Compare the same command under two conditions and get a Markdown report. Source preview, not in v0.9.1.
+
 **Keep your own pet right on your screen all day — running in your macOS menu bar at the pace of your Mac.**
 
 PurrCore turns a single photo, GIF, or AI sprite sheet of **your actual cat, dog, or any pet** into a smooth, proportion-adapted menu-bar companion that speeds up when the CPU is busy and rests calmly when idle (macOS 14+).
