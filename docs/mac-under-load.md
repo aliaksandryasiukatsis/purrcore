@@ -1,38 +1,59 @@
 # Mac Under Load
 
-**Does a background job slow down the work you actually do?** Time one repeatable, non-interactive command on the same Mac, first without and then with a background workload. PurrCore prints a Markdown comparison. No menu bar app, history database, account or telemetry required.
+**How much longer does your work take while something else is running?** Compare the same command under two conditions on your Mac. Get individual timings, median and range, sampled system RAM and swap activity as Markdown, plus an optional PNG. No account, telemetry, history database or menu bar app. Part of PurrCore, GPLv3.
 
-## Try it with Swift
+[Try it](#try-it) · [Read the experiment](mac-under-load-study.md) · [По-русски](#по-русски)
 
-From this checkout, on macOS 14+ with the Swift toolchain:
+## Try it
+
+Use macOS 14+ and a Swift 6 toolchain. This is a **source release**. The prebuilt PurrCore v0.9.1 app and Homebrew cask do not contain this command. From the repository root, run an **automatic control** (one warm-up, then two timed compilations without a deliberately added load):
 
 ```sh
-swift build --product purrcorectl
-# Warm up the same workload once. Discard its output.
-/usr/bin/xcrun swiftc -O -emit-sil Sources/PurrCoreCore/Models.swift -o /dev/null
-"$(swift build --show-bin-path)/purrcorectl" under-load --pairs 1 -- \
-  /usr/bin/xcrun swiftc -O -emit-sil Sources/PurrCoreCore/Models.swift -o /dev/null
+sh script/demo-under-load.sh
 ```
 
-1. **A** — leave the background job off. Type A and press Return. Wait for the next prompt.
-2. **B** — start your own background job in another terminal. When it is doing steady work, type B and press Return. Keep it running through the entire command, then stop your own job.
-3. Read the report. One pair checks the setup, not the hypothesis. Repeat with `--pairs 6` for twelve runs in AB BA AB BA AB BA order. Follow each prompt. The CLI does **not** start, stop or verify the background job.
+For an interactive comparison with an optional share card:
 
-Only run a trusted, repeatable command: it really executes twice per pair (1–10 pairs). Use an absolute executable path, not a shell string. Standard input, output and error of the measured command are discarded. It still has your working directory, environment, file access and network access. Run it by itself first to catch errors. Wrong confirmation or EOF cancels the comparison. A failed command stops the series with its exit status and no report.
+```sh
+swift build -c release --product purrcorectl
+ctl="$(swift build -c release --show-bin-path)/purrcorectl"
+"$ctl" under-load --help
+```
 
-## Share a result others can reproduce
+**Interactive walkthrough.** No model required. Warm the compiler once, then compare the same source file twice. Copy the following into Terminal, then answer the prompts there:
 
-Redirect stdout to a **new** file or copy the final table. Prompts go to stderr. The report omits arguments, paths, prompts, process lists and command output, but does include the OS version and installed memory. Review it before sharing.
+```sh
+/usr/bin/xcrun swiftc -O -c Sources/PurrCoreCore/Models.swift -o /dev/null
+"$ctl" under-load --pairs 1 --png example.png -- \
+  /usr/bin/xcrun swiftc -O -c Sources/PurrCoreCore/Models.swift -o /dev/null
+```
 
-- Add chip, toolchain, commit, safe reproduction steps, cache state and the exact background workload. For local generation include runtime, model, quantization, context and how you checked continuous generation. Loading weights is not generation.
-- Keep power, other applications and input fixed. Use the same warm-up and a consistent recovery interval. Do not compare a clean build with a cached no-op.
-- If the load stops early, thermal state changes materially, or unrelated work starts, record the reason, discard the series and repeat after recovery. Keep null results too.
-- Report medians and ranges, not just the fastest run. Elapsed change is the ratio of the two medians minus one. Positive means slower under B. Check the individual pairs: overlapping ranges and order effects call for another session, not a causal claim.
+| Prompt | What you do | What happens |
+|:--|:--|:--|
+| Ready A? | Leave the background job idle. Type **A** and press Return. | The compiler runs once. |
+| Ready B? | Start your background work elsewhere. Wait for steady progress, type **B** and press Return. | The same command runs while you keep the job active. |
+| Finished B. | Stop your own background job. | Markdown prints to the terminal. Open `example.png` to see the summary. |
 
-RAM is the highest **observed** system usage for each run, not the command's allocation. Sampling roughly every 100 ms misses short spikes. Swap in/out is activity across the whole Mac during the run, not space occupied. Missing counters appear as `n/a`, not zero. Timings include process startup and observation overhead; avoid subsecond commands.
+To check your setup without another workload, leave both conditions idle. That is a **control**, not a performance result. For a meaningful series use `--pairs 6`. The order alternates **AB BA AB BA AB BA**. Follow the prompts, including two consecutive B or A runs. PurrCore does not start, verify or stop your background job.
+
+## Use your own workload
+
+Run `"$ctl" under-load --pairs 6 -- /absolute/path/to/program arg1 arg2`. For a command on your PATH, use an absolute path returned by `command -v` and check it first. Avoid subsecond tasks. Use an isolated test project, a fixed input, identical warm-up and cache state, and consistent pauses. A cached no-op is not a second build.
+
+- **Real execution:** only use trusted, repeatable, non-interactive commands. One to ten pairs means **two to twenty executions** with your working directory, environment, filesystem and network privileges. No sandbox or rollback. The child receives no stdin; its output is suppressed. Test it alone first. Avoid deployments, migrations, destructive jobs, daemons and commands that hang.
+- **Cancel:** type anything except the requested letter at a prompt, or send EOF. A failed command stops the series without a comparison. Interrupting a running trial can forcibly stop its process group; it does not undo writes or stop detached jobs.
+- **Save:** select a fresh PNG filename before `--` or omit `--png`. Existing files are not replaced. If PNG writing fails after measurement, keep the Markdown; the command returns an error. To save Markdown use shell redirection to a new file, preferably with `set -C` in a subshell to prevent overwrites. Prompts go to stderr.
+- **Interpret:** positive means B took longer. The percentage uses unrounded medians, not an average of pairwise percentages. Range means minimum to maximum. Times include process startup and observation overhead. If the first or second run is consistently slower across two or more pairs, both exports flag the pattern. A tie or mixed ordering does not trigger a warning. Neither a small gap nor six pairs proves causation.
+- **Memory:** RAM is the highest observed system usage sampled roughly every 100 ms. Short spikes can be missed. Swap in/out is activity, not disk space occupied. Missing values are `n/a`. None of these counters belongs to the command alone.
+
+## Share a result
+
+Post a table, not a screenshot of your whole desktop. Neither export includes the command line, its output, usernames, paths or prompts. Both include OS version, memory size and timings. Review before sharing. Add your chip, toolchain, commit, workload, A/B conditions, repeat count, any failed attempts and how you verified overlap. Do not include private data. If background work ended early, repeat after recovery and explain why.
+
+[Report a reproduction or a problem](https://github.com/aliaksandryasiukatsis/purrcore/issues/new) — title it **Mac Under Load: …**. An unchanged or faster result is useful too.
 
 ## По-русски
 
-Собери утилиту и прогрей компилятор командами выше. Введи A без фоновой задачи, затем запусти её отдельно и введи B, когда нагрузка станет устойчивой. Утилита сама не управляет фоном. Для шести пар выполни ту же команду с `--pairs 6`: порядок меняется, следуй подсказкам. Используй только безопасную для повторения команду: она действительно выполнится 12 раз. Неверный ответ или ошибка прерывают серию.
+Это сборка из исходников, а не функция готовой версии 0.9.1. Выполни команды из [Try it](#try-it). Компилятор сначала прогреется. Введи A без фоновой задачи, а затем запусти её отдельно и введи B, когда нагрузка станет устойчивой. Программа напечатает таблицу и сохранит карточку в новом файле `example.png`. Можно оставить оба режима одинаковыми для проверки. Утилита сама не управляет фоном.
 
-Положительный процент означает, что медианное время выросло. Память и обмен со свопом измеряются для всего Mac. Если нагрузка завершилась раньше команды или включилась другая тяжёлая задача, отметь причину и повтори серию. Перед публикацией проверь отчёт, допиши условия и убери личные сведения.
+Используй только безопасную для повторения команду: шесть пар — это 12 реальных запусков с твоими правами. Порядок меняется, следуй подсказкам. Другой ответ отменяет серию. У прерывания нет отката. Положительный процент означает, что медианное время выросло. Показатели памяти и обмена со свопом относятся ко всему Mac. Перед публикацией добавь условия A и B и проверь отсутствие личных данных. [Разбор опыта](mac-under-load-study.md#итог).

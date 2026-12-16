@@ -6,7 +6,15 @@
 
 [Русский](README.ru.md) · English
 
-**[Mac Under Load](docs/mac-under-load.md)** · Does your Swift build slow down while a local model is running? Compare the same command under two conditions and get a Markdown report. Source preview, not in v0.9.1.
+## Mac Under Load
+
+**[I switched the order of two Swift runs. The result flipped.](docs/mac-under-load-study.md)** On an M4 Mac mini, the first run was slower in all six pairs, whether Gemma was generating tokens or sitting idle.
+
+Compare your own command. Get Markdown and a PNG without running the menu bar app. From this checkout with Swift 6: `sh script/demo-under-load.sh`. The demo needs no AI model.
+
+[Quick start](docs/mac-under-load.md) · [All 24 timings](docs/mac-under-load-data.md) · [Method](docs/mac-under-load-method.md) · Source only, not in v0.9.1.
+
+## The menu bar app
 
 **Keep your own pet right on your screen all day — running in your macOS menu bar at the pace of your Mac.**
 

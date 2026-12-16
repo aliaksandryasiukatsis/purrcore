@@ -625,7 +625,7 @@ struct PurrCoreCLI {
     private static func printUsage() {
         let usage = """
         Использование:
-          purrcorectl under-load --pairs 1…10 -- /absolute/executable [args…]
+          purrcorectl under-load --pairs 1…10 [--png NEW.png] -- /absolute/executable [args…]
           purrcorectl live
           purrcorectl history [--range 1h|24h|7d] [--points N]
           purrcorectl top [--by cpu|memory] [--range 1h|24h|7d] [--limit N]

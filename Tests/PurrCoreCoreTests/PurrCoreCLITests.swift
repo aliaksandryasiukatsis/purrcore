@@ -291,12 +291,12 @@ final class PurrCoreCLITests: XCTestCase {
 }
 
 extension PurrCoreCLITests {
-    private func comparison(_ input: String, _ command: [String], pairs: String = "1") throws
+    private func comparison(_ input: String, _ command: [String], pairs: String = "1", options: [String] = []) throws
       -> (status: Int32, stdout: Data, stderr: Data) {
         let bin = Bundle(for: Self.self).bundleURL.deletingLastPathComponent().appendingPathComponent("purrcorectl")
         // Give the interactive CLI a finite stdin without interpolating any shell input.
         return try BoundedSubprocess().capture("/bin/sh",
-            ["-c", #"printf '%s' "$0" | "$@""#, input, bin.path, "under-load", "--pairs", pairs, "--"] + command,
+            ["-c", #"printf '%s' "$0" | "$@""#, input, bin.path, "under-load", "--pairs", pairs] + options + ["--"] + command,
             timeout: 15, environment: ["HOME": home.path, "CFFIXED_USER_HOME": home.path, "PATH": "/usr/bin:/bin"])
     }
 
@@ -310,6 +310,8 @@ extension PurrCoreCLITests {
         XCTAssertTrue(report.contains("system-wide"))
         XCTAssertTrue(report.contains("Smoke test only"))
         XCTAssertTrue(report.contains("Elapsed change"))
+        XCTAssertTrue(report.contains("A baseline:"))
+        XCTAssertTrue(report.contains("B comparison:"))
         for row in rows {
             let cells = row.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
             XCTAssertEqual(cells.count, 6)
@@ -338,6 +340,47 @@ extension PurrCoreCLITests {
         let failed = try comparison("A\nB\n", ["/bin/sh", "-c", "exit 17"])
         XCTAssertEqual(failed.status, 17)
         XCTAssertTrue(failed.stdout.isEmpty)
+    }
+
+    func testUnderLoadOrderRequiresBothOrdersAndStrictConsistency() {
+        let series = [4.244, 3.887, 4.075, 3.577, 4.425, 3.921, 4.108, 3.640, 4.381, 3.969, 4.004, 3.588]
+        XCTAssertEqual(TrialOrder.warning(series), "First run slower in every pair")
+        XCTAssertEqual(TrialOrder.warning([1, 2, 2, 3]), "Second run slower in every pair")
+        for inconclusive: [Double] in [[], [2, 1], [1, 2, 3, 4, 5], [2, 1, 1, 2], [1, 2, 1, 1]] {
+            XCTAssertNil(TrialOrder.warning(inconclusive))
+        }
+    }
+
+    func testUnderLoadRepeatedWorkerExitAndCompletion() throws {
+        let answers = String(repeating: "A\nB\nB\nA\n", count: 5)
+        let result = try comparison(answers, ["/bin/sh", "-ec", "for i in 1 2 3; do /usr/bin/true; done"], pairs: "10")
+        XCTAssertEqual(result.status, 0)
+        let text = String(decoding: result.stdout, as: UTF8.self)
+        XCTAssertEqual(text.components(separatedBy: " | A | ").count, 11)
+        XCTAssertEqual(text.components(separatedBy: " | B | ").count, 11)
+    }
+
+    func testUnderLoadExportsPNGWithoutReplacingFiles() throws {
+        let path = home.appendingPathComponent("private-name.png")
+        let opts = ["--png", path.path]
+        let result = try comparison("A\nB\n", ["/bin/sleep", "0.12"], options: opts)
+        XCTAssertEqual(result.status, 0)
+        let png = try Data(contentsOf: path)
+        XCTAssertEqual(Array(png.prefix(8)), [137, 80, 78, 71, 13, 10, 26, 10])
+        XCTAssertNil(png.range(of: Data("private-name".utf8)))
+        XCTAssertTrue(String(decoding: result.stdout, as: UTF8.self).contains("Smoke test only"))
+        for bad in [opts, ["--png", "not-an-image.txt"], ["--png"], ["--unknown"]] {
+            let refused = try comparison("A\nB\n", ["/usr/bin/true"], options: bad)
+            XCTAssertEqual(refused.status, 2)
+            XCTAssertTrue(refused.stdout.isEmpty)
+        }
+        XCTAssertEqual(try Data(contentsOf: path), png)
+        let link = home.appendingPathComponent("dangling.png")
+        let target = home.appendingPathComponent("untouched")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let failed = try comparison("A\nB\n", ["/usr/bin/true"], options: ["--png", link.path])
+        XCTAssertEqual(failed.status, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
     }
 
     func testUnderLoadSuppressesLaunchDiagnostics() throws {
