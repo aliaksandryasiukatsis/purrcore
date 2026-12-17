@@ -237,6 +237,11 @@ public enum CommitUpdateEvaluator {
     public static let hostArchitecture = "x86_64"
     #endif
 
+    public static func manifestFilename(architecture: String = hostArchitecture) -> String {
+        // Keep the original URL for installed Apple Silicon clients.
+        architecture == "arm64" ? "latest-main.json" : "latest-main-\(architecture).json"
+    }
+
     public static func resolve(
         localSHA: String?,
         headCommit: GitHubCommitHeadPayload?,

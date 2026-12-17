@@ -51,7 +51,7 @@ SwiftUI + AppKit, нативные системные API и SQLite. Ноль т
 
 ## Установка или сборка
 
-### Вариант 1: Homebrew Cask (macOS 14+, Apple Silicon)
+### Вариант 1: Homebrew Cask (macOS 14+, Apple Silicon и Intel)
 
 ```bash
 brew install --cask aliaksandryasiukatsis/tap/purrcore
@@ -59,7 +59,7 @@ brew install --cask aliaksandryasiukatsis/tap/purrcore
 
 ### Вариант 2: Готовый архив из GitHub Releases
 
-Для Apple Silicon скачай подходящий ZIP-архив `arm64` из [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), распакуй и перенеси `PurrCore.app` в `/Applications`.
+Для macOS 14+ скачай ZIP-архив для своего Mac (`arm64` для Apple Silicon или `x86_64` для Intel) из [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), распакуй и перенеси `PurrCore.app` в `/Applications`.
 
 > [!NOTE]
 > **Первый запуск на macOS (без платной нотаризации Apple):** Готовые сборки подписаны ad-hoc, поэтому при первом запуске Gatekeeper покажет предупреждение *«Apple не удалось подтвердить, что файл «PurrCore» не содержит вредоносного ПО»*. Чтобы открыть один раз:

@@ -179,10 +179,10 @@ final class V060FeaturesTests: XCTestCase {
     }
 
     private func manifest(_ sha: String, digest: String = String(repeating: "a", count: 64),
-                          architecture: String? = nil) -> CommitBuildManifest {
+                          architecture: String? = nil, assetArch: String = "arm64") -> CommitBuildManifest {
         CommitBuildManifest(repo: "a/b", branch: "main", sha: sha, shortSHA: String(sha.prefix(7)),
-            version: "1", commitTitle: "", publishedAt: "", assetName: "PurrCore-macos-arm64.zip",
-            assetURL: "https://github.com/a/b/releases/download/latest-main/PurrCore-macos-arm64.zip",
+            version: "1", commitTitle: "", publishedAt: "", assetName: "PurrCore-macos-\(assetArch).zip",
+            assetURL: "https://github.com/a/b/releases/download/latest-main/PurrCore-macos-\(assetArch).zip",
             sha256: digest, architecture: architecture)
     }
 
@@ -213,6 +213,22 @@ final class V060FeaturesTests: XCTestCase {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         object.removeValue(forKey: "sha256")
         XCTAssertThrowsError(try JSONDecoder().decode(CommitBuildManifest.self, from: JSONSerialization.data(withJSONObject: object)))
+    }
+
+    func testRollingManifestSelectionAndIntelUpdate() {
+        XCTAssertEqual(CommitUpdateEvaluator.manifestFilename(architecture: "arm64"), "latest-main.json")
+        XCTAssertEqual(CommitUpdateEvaluator.manifestFilename(architecture: "x86_64"), "latest-main-x86_64.json")
+        let head = GitHubCommitHeadPayload(sha: String(repeating: "a", count: 40), htmlURL: nil, commit: .init(message: "HEAD"))
+        let intel = manifest(head.sha, architecture: "x86_64", assetArch: "x86_64")
+        func resolve(host: String) -> CommitUpdateResolution {
+            CommitUpdateEvaluator.resolve(localSHA: "60b5b58", headCommit: head,
+                manifest: intel, repository: "a/b", architecture: host)
+        }
+        XCTAssertEqual(resolve(host: "arm64"), .unsupportedArchitecture)
+        guard case let .updateAvailable(candidate) = resolve(host: "x86_64") else {
+            return XCTFail("Valid Intel manifest was rejected")
+        }
+        XCTAssertEqual(candidate.downloadURL.lastPathComponent, "PurrCore-macos-x86_64.zip")
     }
 
     func testManifestArchitectureAndEmbeddedSHAAreMandatoryMatches() throws {

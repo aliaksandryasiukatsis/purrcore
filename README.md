@@ -51,7 +51,7 @@ SwiftUI + AppKit, native system APIs, and SQLite. Zero telemetry, zero backgroun
 
 ## Install or build
 
-### Option 1: Homebrew Cask (macOS 14+, Apple Silicon)
+### Option 1: Homebrew Cask (macOS 14+, Apple Silicon & Intel)
 
 ```bash
 brew install --cask aliaksandryasiukatsis/tap/purrcore
@@ -59,7 +59,7 @@ brew install --cask aliaksandryasiukatsis/tap/purrcore
 
 ### Option 2: Download prebuilt archive
 
-For Apple Silicon, choose the matching `arm64` ZIP from [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
+On macOS 14+, download the ZIP for your Mac (`arm64` for Apple Silicon or `x86_64` for Intel) from [GitHub Releases](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest), unzip, and move `PurrCore.app` to `/Applications`.
 
 > [!NOTE]
 > **First launch on macOS (not Apple-notarized):** Prebuilt releases are ad-hoc signed, so macOS Gatekeeper will show *"Apple could not verify 'PurrCore' is free of malware"* on first launch. To open it once:

@@ -13,8 +13,8 @@ final class ReleaseMetadataTests: XCTestCase {
         let info = try XCTUnwrap(try PropertyListSerialization.propertyList(from: Data(script[from..<to].utf8),
             format: nil) as? [String: Any])
         let version = try XCTUnwrap(info["CFBundleShortVersionString"] as? String)
-        XCTAssertEqual(version, "0.9.1")
-        XCTAssertEqual(info["CFBundleVersion"] as? String, "23")
+        XCTAssertEqual(version, "0.9.2")
+        XCTAssertEqual(info["CFBundleVersion"] as? String, "24")
         XCTAssertEqual(SemanticVersion(parsing: "v" + version)?.description, version)
         let updater = try String(contentsOf: root.appendingPathComponent("Sources/PurrCore/AppUpdater.swift"), encoding: .utf8)
         XCTAssertTrue(updater.contains(#"(info?["CFBundleShortVersionString"] as? String) ?? ""# + version + "\""))

@@ -31,7 +31,7 @@ final class AppUpdater: ObservableObject {
         let rawSHA = info?["GitCommitSHA"] as? String
         self.localCommitSHA = CommitUpdateEvaluator.normalizeSHA(rawSHA)
         self.localShortSHA = localCommitSHA.map(CommitUpdateEvaluator.shortSHA) ?? "dev"
-        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.9.1"
+        self.localVersion = (info?["CFBundleShortVersionString"] as? String) ?? "0.9.2"
 
         startPeriodicChecks()
     }
@@ -176,8 +176,9 @@ final class AppUpdater: ObservableObject {
     }
 
     private func fetchLatestManifest(session: URLSession) async throws -> CommitBuildManifest? {
+        let filename = CommitUpdateEvaluator.manifestFilename()
         let cacheBuster = Int(Date().timeIntervalSince1970)
-        guard let url = URL(string: "https://github.com/\(Self.repository)/releases/download/latest-main/latest-main.json?t=\(cacheBuster)") else {
+        guard let url = URL(string: "https://github.com/\(Self.repository)/releases/download/latest-main/\(filename)?t=\(cacheBuster)") else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
