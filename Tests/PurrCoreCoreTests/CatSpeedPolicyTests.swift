@@ -13,4 +13,12 @@ final class CatSpeedPolicyTests: XCTestCase {
         XCTAssertEqual(CatSpeedPolicy.frameInterval(cpuPercent: -50), 0.20, accuracy: 0.0001)
         XCTAssertEqual(CatSpeedPolicy.frameInterval(cpuPercent: 400), 0.08, accuracy: 0.0001)
     }
+
+    func testShouldAnimateRespectsAndOptionallyOverridesReduceMotion() {
+        XCTAssertTrue(CatSpeedPolicy.shouldAnimate(animationEnabled: true, reduceMotion: false, ignoreReduceMotion: false, isResting: false))
+        XCTAssertFalse(CatSpeedPolicy.shouldAnimate(animationEnabled: true, reduceMotion: true, ignoreReduceMotion: false, isResting: false))
+        XCTAssertTrue(CatSpeedPolicy.shouldAnimate(animationEnabled: true, reduceMotion: true, ignoreReduceMotion: true, isResting: false))
+        XCTAssertFalse(CatSpeedPolicy.shouldAnimate(animationEnabled: false, reduceMotion: true, ignoreReduceMotion: true, isResting: false))
+        XCTAssertFalse(CatSpeedPolicy.shouldAnimate(animationEnabled: true, reduceMotion: true, ignoreReduceMotion: true, isResting: true))
+    }
 }

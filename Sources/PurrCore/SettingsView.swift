@@ -8,6 +8,7 @@ struct SettingsView: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updater: AppUpdater
     @AppStorage(AppDefaults.animationEnabled) private var animationEnabled = true
+    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
     @AppStorage(AppDefaults.restWhenIdle) private var restWhenIdle = true
     @AppStorage(AppDefaults.historyEnabled) private var historyEnabled = true
     @AppStorage(AppDefaults.statusMetric) private var statusMetric = StatusMetric.cpu.rawValue
@@ -103,6 +104,9 @@ struct SettingsView: View {
                     .accessibilityLabel(tr("Анимировать бег"))
 
                 Toggle(tr("Дремать в простое (при нагрузке CPU < 3%)"), isOn: $restWhenIdle)
+                    .disabled(!animationEnabled)
+
+                Toggle(tr("Анимировать при «Уменьшении движения»"), isOn: $ignoreReduceMotion)
                     .disabled(!animationEnabled)
 
                 HStack(spacing: 8) {

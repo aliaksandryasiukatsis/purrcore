@@ -44,6 +44,7 @@ final class ReplyOnce: @unchecked Sendable {
 
 enum AppDefaults {
     static let animationEnabled = "animationEnabled"
+    static let ignoreReduceMotion = "ignoreReduceMotion"
     static let restWhenIdle = "restWhenIdle"
     static let historyEnabled = "historyEnabled"
     static let statusMetric = "statusMetric"
@@ -56,6 +57,7 @@ enum AppDefaults {
     static func register() {
         UserDefaults.standard.register(defaults: [
             animationEnabled: true,
+            ignoreReduceMotion: false,
             restWhenIdle: true,
             historyEnabled: true,
             statusMetric: StatusMetric.cpu.rawValue,

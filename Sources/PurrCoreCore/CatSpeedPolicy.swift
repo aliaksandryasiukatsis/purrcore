@@ -6,6 +6,15 @@ public enum CatSpeedPolicy {
     public static let idleRestDelaySeconds: TimeInterval = 30.0
     public static let restingFrameIndex: Int = 2
 
+    public static func shouldAnimate(
+        animationEnabled: Bool,
+        reduceMotion: Bool,
+        ignoreReduceMotion: Bool,
+        isResting: Bool
+    ) -> Bool {
+        animationEnabled && (!reduceMotion || ignoreReduceMotion) && !isResting
+    }
+
     public static func frameInterval(cpuPercent: Double) -> TimeInterval {
         let normalizedLoad = min(max(cpuPercent, 0), 100) / 100
         return 0.20 - 0.12 * normalizedLoad

@@ -84,6 +84,7 @@ struct AnimatedPetView: NSViewRepresentable {
     let isResting: Bool
     let reduceMotion: Bool
     let customFrames: [CGImage]?
+    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
 
     init(
         cpuPercent: Double,
@@ -107,7 +108,12 @@ struct AnimatedPetView: NSViewRepresentable {
         view.update(
             customFrames: customFrames,
             cpuPercent: cpuPercent,
-            shouldAnimate: animationEnabled && !reduceMotion && !isResting,
+            shouldAnimate: CatSpeedPolicy.shouldAnimate(
+                animationEnabled: animationEnabled,
+                reduceMotion: reduceMotion,
+                ignoreReduceMotion: ignoreReduceMotion,
+                isResting: isResting
+            ),
             isResting: isResting
         )
     }
@@ -629,6 +635,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private var lastTitleRefresh = Date.distantPast
     private var cachedStatusMetric: String
     private var cachedAnimationEnabled: Bool
+    private var cachedIgnoreReduceMotion: Bool
     private var cachedDetailedInterval: Int
     private var subscriptions: Set<AnyCancellable> = []
     private var globalMouseMonitor: Any?
@@ -650,6 +657,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         self.openSettings = openSettings
         self.cachedStatusMetric = UserDefaults.standard.string(forKey: AppDefaults.statusMetric) ?? StatusMetric.cpu.rawValue
         self.cachedAnimationEnabled = UserDefaults.standard.bool(forKey: AppDefaults.animationEnabled)
+        self.cachedIgnoreReduceMotion = UserDefaults.standard.bool(forKey: AppDefaults.ignoreReduceMotion)
         self.cachedDetailedInterval = UserDefaults.standard.integer(forKey: AppDefaults.detailedProcessInterval)
         super.init()
 
@@ -703,7 +711,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 let announcement = state.message
                 NSAccessibility.post(element: button, notification: .announcementRequested,
                     userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
-                guard cachedAnimationEnabled, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+                guard CatSpeedPolicy.shouldAnimate(
+                    animationEnabled: cachedAnimationEnabled,
+                    reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+                    ignoreReduceMotion: cachedIgnoreReduceMotion,
+                    isResting: false
+                ) else { return }
                 let nod = CAKeyframeAnimation(keyPath: "transform.rotation")
                 nod.values = [0, -0.12, 0]
                 nod.duration = 0.45
@@ -1068,15 +1081,18 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private func handleUserDefaultsChanged() {
         let currentMetric = UserDefaults.standard.string(forKey: AppDefaults.statusMetric) ?? StatusMetric.cpu.rawValue
         let currentAnimation = UserDefaults.standard.bool(forKey: AppDefaults.animationEnabled)
+        let currentIgnoreReduceMotion = UserDefaults.standard.bool(forKey: AppDefaults.ignoreReduceMotion)
         let currentInterval = UserDefaults.standard.integer(forKey: AppDefaults.detailedProcessInterval)
 
         let metricChanged = currentMetric != cachedStatusMetric
         let animationChanged = currentAnimation != cachedAnimationEnabled
+            || currentIgnoreReduceMotion != cachedIgnoreReduceMotion
         let intervalChanged = currentInterval != cachedDetailedInterval
         guard metricChanged || animationChanged || intervalChanged else { return }
 
         cachedStatusMetric = currentMetric
         cachedAnimationEnabled = currentAnimation
+        cachedIgnoreReduceMotion = currentIgnoreReduceMotion
         cachedDetailedInterval = currentInterval
 
         if metricChanged || intervalChanged {
@@ -1120,9 +1136,12 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private func refreshAnimation(cpuPercent: Double) {
         let frames = menuFrames
         let resting = model.isPetResting
-        let shouldAnimate = cachedAnimationEnabled
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            && !resting
+        let shouldAnimate = CatSpeedPolicy.shouldAnimate(
+            animationEnabled: cachedAnimationEnabled,
+            reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            ignoreReduceMotion: cachedIgnoreReduceMotion,
+            isResting: resting
+        )
         guard shouldAnimate, !frames.isEmpty else {
             catLayer.removeAnimation(forKey: "catRun")
             if !frames.isEmpty {

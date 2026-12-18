@@ -157,6 +157,7 @@
 "Вставь задание в Codex на этом Mac. Затем выбери готовый PNG: 8 равных кадров в одном горизонтальном ряду, с прозрачным фоном." = "Paste the prompt into Codex on this Mac. Then choose a finished PNG with 8 equal frames in one horizontal row and a transparent background.";
 "PurrCore хранит уменьшенную копию фото без метаданных и не отправляет её в интернет. При генерации в Codex фото обрабатывает выбранный там сервис." = "PurrCore stores a reduced copy of the photo without metadata and does not send it online. When generating with Codex, the service selected there processes the photo.";
 "Анимировать бег" = "Animate running";
+"Анимировать при «Уменьшении движения»" = "Animate when Reduce Motion is on";
 "Показатель рядом с питомцем" = "Metric beside the pet";
 "При включённом системном «Уменьшении движения» питомец остаётся неподвижным." = "When system Reduce Motion is enabled, the pet stays still.";
 "Мониторинг" = "Monitoring";
