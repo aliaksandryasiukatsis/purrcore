@@ -146,7 +146,9 @@ struct SettingsView: View {
             } header: {
                 Text(tr("Твой питомец в строке меню"))
             } footer: {
-                Text(tr("В Студии питомца можно перетащить или вставить (⌘V) лист 4×2 / 1×8 из любого AI-чата (ChatGPT, Gemini, Claude…), GIF или обычное фото — PurrCore сам нарежет кадры, уберёт фон и выровняет лапы. При системном «Уменьшении движения» питомец остаётся неподвижным."))
+                Text(tr("Перетащи в Студию питомца лист кадров, GIF или фото либо вставь его с помощью ⌘V. PurrCore нарежет кадры, уберёт фон и выровняет лапы.") + " " + (ignoreReduceMotion
+                    ? tr("«Уменьшение движения» не приостанавливает анимацию питомца.")
+                    : tr("«Уменьшение движения» приостанавливает анимацию питомца.")))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.leading)
@@ -401,6 +403,7 @@ private struct StatusItemPreview: View {
     @ObservedObject var model: AppModel
     let metricRawValue: String
     let animationEnabled: Bool
+    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var metricValue: String {
@@ -416,9 +419,11 @@ private struct StatusItemPreview: View {
                 let slot = CatAsset.slotSize(for: model.petAnimation, height: 24)
                 AnimatedPetView(
                     cpuPercent: model.snapshot.cpuPercent,
-                    animationEnabled: animationEnabled,
-                    isResting: model.isPetResting,
-                    reduceMotion: reduceMotion,
+                    motion: CatSpeedPolicy.motionState(
+                        animationEnabled: animationEnabled, reduceMotion: reduceMotion,
+                        ignoreReduceMotion: ignoreReduceMotion, isResting: model.isPetResting,
+                        frameCount: model.petAnimation?.count ?? CatAnimationConfig.frameCount
+                    ),
                     customFrames: model.petAnimation
                 )
                 .frame(width: slot.width, height: slot.height)

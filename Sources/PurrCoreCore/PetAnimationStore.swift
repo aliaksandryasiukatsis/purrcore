@@ -47,8 +47,13 @@ public struct PetAnimationStore: Sendable {
     /// Persists an already-processed `PetProcessedSprite` preview atomically.
     public func saveProcessedAnimation(_ processed: PetProcessedSprite) throws -> [CGImage] {
         guard !processed.frames.isEmpty else { throw PetAnimationError.emptyFrames }
-        try persist(stripImage: processed.stripImage, frameCount: processed.frames.count)
-        return processed.frames
+        let frameCount = processed.frames.count
+        let encoded = try encodeStripData(stripImage: processed.stripImage, frameCount: frameCount)
+        // Validate and derive the exact compact frames before overwriting any existing pet on disk.
+        let compactStrip = try readStrip(from: encoded, storedCount: frameCount)
+        let compact = try frames(in: compactStrip, frameCount: frameCount)
+        try writePersisted(data: encoded, frameCount: frameCount)
+        return compact
     }
 
     public func reset() throws {
@@ -61,6 +66,11 @@ public struct PetAnimationStore: Sendable {
     }
 
     private func persist(stripImage: CGImage, frameCount: Int) throws {
+        let encoded = try encodeStripData(stripImage: stripImage, frameCount: frameCount)
+        try writePersisted(data: encoded, frameCount: frameCount)
+    }
+
+    private func encodeStripData(stripImage: CGImage, frameCount: Int) throws -> Data {
         guard (1...Self.maxPersistedFrames).contains(frameCount) else { throw PetAnimationError.invalidStrip }
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else {
@@ -72,9 +82,13 @@ public struct PetAnimationStore: Sendable {
         guard CGImageDestinationFinalize(destination), data.length <= PetPhotoStore.maximumInputBytes else {
             throw PetAnimationError.invalidStrip
         }
+        return data as Data
+    }
+
+    private func writePersisted(data: Data, frameCount: Int) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        try (data as Data).write(to: animationURL, options: .atomic)
+        try data.write(to: animationURL, options: .atomic)
 
         let meta = try JSONEncoder().encode(Metadata(frameCount: frameCount))
         try meta.write(to: metadataURL, options: .atomic)
@@ -95,6 +109,10 @@ public struct PetAnimationStore: Sendable {
             throw PetAnimationError.invalidStrip
         }
         let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        return try readStrip(from: data, storedCount: storedCount)
+    }
+
+    private func readStrip(from data: Data, storedCount: Int?) throws -> CGImage {
         guard data.count <= PetPhotoStore.maximumInputBytes,
               let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
               CGImageSourceGetType(source) as String? == UTType.png.identifier,

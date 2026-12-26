@@ -5,6 +5,30 @@ public enum ServiceSort: CaseIterable, Sendable { case traffic, memory, port }
 
 /// A projection of one in-memory snapshot. Columns refer to the owning process, not per-port usage.
 public struct ServiceRows: Sendable {
+    public struct LocalhostConflict: Identifiable, Sendable {
+        public let kind: ServiceSocketKind
+        public let port: Int
+        public let ipv4: ServiceProcess
+        public let ipv6: ServiceProcess
+        public var id: String { "\(kind.rawValue):\(port)" }
+    }
+
+    /// Use the whole snapshot: a search may hide one of the two owners.
+    public static func localhostConflicts(in snapshot: NetworkServicesSnapshot) -> [LocalhostConflict] {
+        let local = snapshot.listeners.filter {
+            ($0.process.pid ?? 0) > 0 && ($0.endpoint.host == "127.0.0.1" || $0.endpoint.host == "::1")
+        }
+        let groups = Dictionary(grouping: local) { "\($0.kind.rawValue):\($0.endpoint.port)" }
+        return groups.values.compactMap { rows -> LocalhostConflict? in
+            for v4 in rows where v4.endpoint.host == "127.0.0.1" {
+                if let v6 = rows.first(where: { $0.endpoint.host == "::1" && $0.process.pid != v4.process.pid }) {
+                    return LocalhostConflict(kind: v4.kind, port: v4.endpoint.port, ipv4: v4.process, ipv6: v6.process)
+                }
+            }
+            return nil
+        }.sorted { ($0.port, $0.kind.rawValue) < ($1.port, $1.kind.rawValue) }
+    }
+
     private let sockets: [ServiceListener]
     private let agents: [ServiceTunnel]
 

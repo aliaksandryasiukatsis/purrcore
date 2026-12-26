@@ -229,7 +229,13 @@ public struct MetricAvailability: Codable, Equatable, Sendable {
 public struct SystemSnapshot: Codable, Equatable, Sendable {
     public let timestamp: Date
     public let cpuPercent: Double
+    /// Logical processors used for load normalization.
     public let coreCount: Int
+    public let physicalCoreCount: Int?
+    public var hasMultipleThreadsPerCore: Bool {
+        guard let physicalCoreCount else { return false }
+        return physicalCoreCount > 0 && physicalCoreCount < coreCount
+    }
     public let perCoreCPU: [Double]
     public let coreClusters: [CoreClusterKind]
     public let gpuPercent: Double?
@@ -244,6 +250,7 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
         timestamp: Date,
         cpuPercent: Double,
         coreCount: Int = max(ProcessInfo.processInfo.activeProcessorCount, 1),
+        physicalCoreCount: Int? = nil,
         perCoreCPU: [Double] = [],
         coreClusters: [CoreClusterKind] = [],
         gpuPercent: Double? = nil,
@@ -257,6 +264,7 @@ public struct SystemSnapshot: Codable, Equatable, Sendable {
         self.timestamp = timestamp
         self.cpuPercent = min(max(cpuPercent, 0), 100)
         self.coreCount = max(coreCount, max(perCoreCPU.count, 1))
+        self.physicalCoreCount = physicalCoreCount
         self.perCoreCPU = perCoreCPU.map { min(max($0, 0), 100) }
         self.coreClusters = coreClusters
         self.gpuPercent = gpuPercent.map { min(max($0, 0), 100) }

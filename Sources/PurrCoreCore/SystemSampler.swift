@@ -43,6 +43,7 @@ public actor SystemSampler {
     private let timebaseNumer: UInt64
     private let timebaseDenom: UInt64
     private let coreCount: Int
+    private let physicalCoreCount: Int?
     private let coreClusters: [CoreClusterKind]
     private let currentUID: uid_t
     private let selfPID: Int32
@@ -77,7 +78,8 @@ public actor SystemSampler {
             timebaseDenom = 1
         }
 
-        let detectedCores = max(ProcessInfo.processInfo.activeProcessorCount, 1)
+        let detectedCores = max(Self.sysctlInt("hw.logicalcpu") ?? ProcessInfo.processInfo.activeProcessorCount, 1)
+        physicalCoreCount = Self.sysctlInt("hw.physicalcpu")
         coreCount = detectedCores
         coreClusters = Self.detectCoreClusters(expectedCoreCount: detectedCores)
         currentUID = getuid()
@@ -166,10 +168,6 @@ public actor SystemSampler {
         let tiler = (statistics["Tiler Utilization %"] as? NSNumber)?.doubleValue
         if renderer != nil || tiler != nil {
             return min(max(max(renderer ?? 0, tiler ?? 0), 0), 100)
-        }
-        if let rawCore = (statistics["GPU Core Utilization"] as? NSNumber)?.doubleValue {
-            let scaled = rawCore > 100 ? (rawCore / 10_000_000.0) : rawCore
-            return min(max(scaled, 0), 100)
         }
         return nil
     }
@@ -358,6 +356,7 @@ public actor SystemSampler {
             timestamp: date,
             cpuPercent: cpu?.total ?? 0,
             coreCount: max(perCore.count, coreCount),
+            physicalCoreCount: physicalCoreCount,
             perCoreCPU: perCore,
             coreClusters: matchedClusters,
             gpuPercent: gpu,

@@ -48,6 +48,7 @@ mkdir -p "$APP_MACOS" "$APP_RESOURCES"
 cp "$BIN_DIR/$APP_NAME" "$APP_MACOS/$APP_NAME"
 cp "$BIN_DIR/purrcorectl" "$APP_RESOURCES/purrcorectl"
 cp -R "$BIN_DIR/PurrCore_PurrCore.bundle" "$APP_RESOURCES/PurrCore_PurrCore.bundle"
+cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_RESOURCES/AppIcon.icns"
 cp "$BIN_DIR/purrcorectl" "$DIST_DIR/purrcorectl"
 chmod +x "$APP_MACOS/$APP_NAME" "$APP_RESOURCES/purrcorectl" "$DIST_DIR/purrcorectl"
 
@@ -64,12 +65,14 @@ cat >"$INFO_PLIST" <<PLIST
   <string>$APP_NAME</string>
   <key>CFBundleDisplayName</key>
   <string>$APP_NAME</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.9.3</string>
+  <string>0.10.0</string>
   <key>CFBundleVersion</key>
-  <string>25</string>
+  <string>26</string>
   <key>GitCommitSHA</key>
   <string>$GIT_SHA</string>
   <key>LSMinimumSystemVersion</key>

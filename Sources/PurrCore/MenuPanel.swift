@@ -8,9 +8,12 @@ struct MenuPanel: View {
     let onOpenDashboard: (DashboardSection, HardwareFocusArea?) -> Void
     let onOpenSSDHealth: () -> Void
     let onOpenSettings: () -> Void
+    let onOpenPetStudio: () -> Void
     let onQuit: () -> Void
 
     @AppStorage(AppDefaults.animationEnabled) private var animationEnabled = true
+    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
+    @State private var openingStudio = false
     @AppStorage(AppDefaults.statusMetric) private var statusMetric = StatusMetric.cpu.rawValue
     @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -127,28 +130,66 @@ struct MenuPanel: View {
         }
     }
 
+    private func petSubtitle(_ motion: PetMotionState) -> String {
+        switch motion {
+        case .running: tr("питомец бежит в темпе нагрузки")
+        case .resting: tr("питомец дремлет · нагрузка низкая")
+        case .pausedReduceMotion: tr("Пауза · Уменьшение движения")
+        case .pausedDisabled: tr("Анимация выключена")
+        case .staticPet: tr("Питомец · статичный стикер")
+        }
+    }
+
+    private func openStudio(motion: PetMotionState) {
+        guard !openingStudio else { return }
+        guard motion.allowsReactions else { return onOpenPetStudio() }
+        openingStudio = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(280))
+            openingStudio = false
+            onOpenPetStudio()
+        }
+    }
+
     private var header: some View {
         let petSlot = CatAsset.slotSize(for: model.petAnimation, height: 26)
+        let motion = CatSpeedPolicy.motionState(
+            animationEnabled: animationEnabled, reduceMotion: reduceMotion,
+            ignoreReduceMotion: ignoreReduceMotion, isResting: model.isPetResting,
+            frameCount: model.petAnimation?.count ?? CatAnimationConfig.frameCount
+        )
         return HStack(spacing: 9) {
-            AnimatedPetView(
-                cpuPercent: model.snapshot.cpuPercent,
-                animationEnabled: animationEnabled,
-                isResting: model.isPetResting,
-                reduceMotion: reduceMotion,
-                customFrames: model.petAnimation
-            )
-            .frame(width: min(petSlot.width, 60), height: petSlot.height)
+            Button { openStudio(motion: motion) } label: {
+                AnimatedPetView(cpuPercent: model.snapshot.cpuPercent, motion: motion,
+                                customFrames: model.petAnimation, hop: openingStudio)
+                    .frame(width: min(petSlot.width, 60), height: petSlot.height)
+                    .allowsHitTesting(false)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tr("Студия питомца"))
+            .help(tr("Студия питомца"))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("PurrCore")
-                    .font(.system(size: 14, weight: .semibold))
-                Text(model.isPetResting
-                    ? tr("питомец дремлет · нагрузка низкая")
-                    : tr("питомец бежит в темпе нагрузки"))
+                HStack(spacing: 6) {
+                    Text("PurrCore")
+                        .font(.system(size: 14, weight: .semibold))
+                    if motion == .pausedReduceMotion {
+                        Button(tr("Анимировать")) { ignoreReduceMotion = true }
+                            .controlSize(.mini)
+                            .fixedSize()
+                    }
+                }
+                Text(petSubtitle(motion))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.88)
+                if model.petAnimation == nil {
+                    Button(tr("Сделать своего питомца →")) { openStudio(motion: motion) }
+                        .buttonStyle(.link)
+                        .font(.caption)
+                }
             }
 
             Spacer(minLength: 6)
@@ -162,6 +203,7 @@ struct MenuPanel: View {
                     perCoreCPU: model.snapshot.perCoreCPU,
                     coreClusters: model.snapshot.coreClusters,
                     coreCount: model.snapshot.coreCount,
+                    physicalCoreCount: model.snapshot.physicalCoreCount,
                     compact: true
                 )
             }
@@ -263,6 +305,11 @@ struct MenuPanel: View {
 
     private var portsSummaryRow: some View {
         let total = model.hardware.ports.count
+        if total == 0, !model.hardware.displays.isEmpty {
+            return summaryRow(tr("Дисплеи"), icon: "display", summary: String(model.hardware.displays.count)) {
+                onOpenDashboard(.hardware, .displays)
+            }
+        }
         let active = model.hardware.ports.filter(\.isConnected).count
         let summary = model.hasHardwareSnapshot && total > 0
             ? tr("%@ из %@ заняты", String(active), String(total)) : "—"
@@ -549,6 +596,7 @@ struct MenuPanel: View {
                         ProcessCompactRow(
                             process: process,
                             totalCores: model.snapshot.coreCount,
+                            hasMultipleThreadsPerCore: model.snapshot.hasMultipleThreadsPerCore,
                             sortMode: activeProcessSort,
                             onProcessActionCompleted: {
                                 model.requestImmediateProcessRefresh()
@@ -650,6 +698,7 @@ struct CoreLoadStrip: View {
     let perCoreCPU: [Double]
     var coreClusters: [CoreClusterKind] = []
     let coreCount: Int
+    var physicalCoreCount: Int? = nil
     var compact: Bool = true
 
     private var hasClusters: Bool {
@@ -683,6 +732,11 @@ struct CoreLoadStrip: View {
         sortedLoads.filter { $0 >= 35 }.count
     }
 
+    private var hasMultipleThreadsPerCore: Bool {
+        guard let physicalCoreCount else { return false }
+        return physicalCoreCount > 0 && physicalCoreCount < totalCores
+    }
+
     private var helpDescription: String {
         if hasClusters {
             let pBusy = performanceLoads.filter { $0 >= 35 }.count
@@ -695,7 +749,21 @@ struct CoreLoadStrip: View {
                 String(describing: efficiencyLoads.count)
             )
         }
+        if hasMultipleThreadsPerCore, let physicalCoreCount {
+            return tr("Ядра: %@ · потоки: %@", String(physicalCoreCount), String(totalCores))
+                + " · "
+                + tr("Активных потоков: %@", String(busyCores))
+        }
         return tr("Активных ядер: %@ из %@ (красные ≥70%, оранжевые 35–69%, зелёные <35%)", String(describing: busyCores), String(describing: totalCores))
+    }
+
+    private var accessibilityDescription: String {
+        if hasMultipleThreadsPerCore, let physicalCoreCount {
+            return tr("Ядра: %@ · потоки: %@", String(physicalCoreCount), String(totalCores))
+                + " · "
+                + tr("Активных потоков: %@", String(busyCores))
+        }
+        return tr("Загружено %@ из %@ ядер", String(describing: busyCores), String(describing: totalCores))
     }
 
     var body: some View {
@@ -724,7 +792,7 @@ struct CoreLoadStrip: View {
         }
         .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(tr("Загружено %@ из %@ ядер", String(describing: busyCores), String(describing: totalCores)))
+        .accessibilityLabel(accessibilityDescription)
         .help(helpDescription)
     }
 
@@ -860,6 +928,7 @@ struct ProcessActionMenuItems: View {
 struct ProcessCompactRow: View {
     let process: ProcessGroupSample
     let totalCores: Int
+    var hasMultipleThreadsPerCore: Bool = false
     var sortMode: ProcessHistorySort = .cpu
     var onProcessActionCompleted: (() -> Void)? = nil
 
@@ -923,6 +992,8 @@ struct ProcessCompactRow: View {
         .contextMenu {
             ProcessActionMenuItems(process: process, onCompleted: onProcessActionCompleted)
         }
-        .help(MetricFormat.processCPU(process, totalCores: totalCores))
+        .help(hasMultipleThreadsPerCore
+              ? MetricFormat.percent(process.cpuPercent)
+              : MetricFormat.processCPU(process, totalCores: totalCores))
     }
 }

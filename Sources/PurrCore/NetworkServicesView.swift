@@ -157,6 +157,11 @@ struct NetworkServicesView: View {
         let listeners = rows.listeners(for: filter)
         let tunnels = rows.tunnels(for: filter)
         return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(ServiceRows.localhostConflicts(in: snapshot)) { conflict in
+                let transport = conflict.kind == .tcpListener ? "TCP" : "UDP"
+                notice(transport + " · " + tr("Конфликт localhost:%@ — IPv4: %@, IPv6: %@",
+                    String(conflict.port), ownerLabel(conflict.ipv4), ownerLabel(conflict.ipv6)))
+            }
             if let warning = snapshot.tcpState.warning { notice("TCP · " + warning) }
             if let warning = snapshot.udpState.warning { notice("UDP · " + warning) }
             if snapshot.passiveState == .denied || snapshot.passiveState == .failed {
@@ -587,6 +592,11 @@ private extension NetworkServicesSnapshot {
         case .tunnel(let id): tunnels.contains { $0.id == id }
         }
     }
+}
+
+private func ownerLabel(_ process: ServiceProcess) -> String {
+    let name = process.cwdSuffix ?? processName(process)
+    return process.pid.map { "\(name) (PID \($0))" } ?? name
 }
 
 private func processName(_ process: ServiceProcess) -> String {

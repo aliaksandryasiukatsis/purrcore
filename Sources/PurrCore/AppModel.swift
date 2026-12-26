@@ -639,15 +639,19 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var petReplayPoints: [HistoryPoint] {
+        let start = Date.now.addingTimeInterval(-60)
+        return Array(livePoints.reversed().prefix { $0.timestamp >= start }.reversed())
+    }
+
     func applyProcessedPet(_ processed: PetProcessedSprite) async throws {
         guard let petAnimationStore else { throw PetAnimationError.invalidImage }
         importingPetAsset = true
         petAssets.animationError = nil
         defer { importingPetAsset = false }
-        let frames = try await Task.detached(priority: .userInitiated) {
+        petAnimation = try await Task.detached(priority: .userInitiated) {
             try petAnimationStore.saveProcessedAnimation(processed)
         }.value
-        petAnimation = frames
     }
 
     func resetPetAnimation() {

@@ -2,15 +2,20 @@
 
 [![CI](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml/badge.svg)](https://github.com/aliaksandryasiukatsis/purrcore/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/aliaksandryasiukatsis/purrcore)](https://github.com/aliaksandryasiukatsis/purrcore/releases/latest)
+[![macOS 14+ Apple Silicon & Intel](https://img.shields.io/badge/macOS_14%2B-Apple_Silicon_%26_Intel-2c313c.svg)](#install-or-build)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue.svg)](LICENSE)
 
 [Русский](README.ru.md) · English
 
 **Keep your own pet right on your screen all day — running in your macOS menu bar at the pace of your Mac.**
 
-PurrCore turns a single photo, GIF, or AI sprite sheet of **your actual cat, dog, or any pet** into a smooth, proportion-adapted menu-bar companion that speeds up when the CPU is busy and rests calmly when idle (macOS 14+).
+PurrCore turns a single photo, GIF, or AI sprite sheet of **your actual cat, dog, or any pet** into a smooth, proportion-adapted menu-bar companion that speeds up when the CPU is busy and rests calmly when idle (**macOS 14+, native Apple Silicon & Intel**).
 
-Underneath sits a calm, native **RunCat alternative** and zero-root hardware monitor: per-core `P`/`E` CPU load, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap metrics, awake-time tracking, read-only SSD SMART health, a built-in **Pet Studio** (no Photoshop or CLI needed), and a **Hardware & Ports** inspector with live Mac + monitor + USB-C/Thunderbolt topology, EDID refresh diagnostics, Dock A→B check, peripheral batteries, and honest wattage.
+```bash
+brew install --cask aliaksandryasiukatsis/tap/purrcore
+```
+
+Underneath sits a calm, native **RunCat alternative** and zero-root hardware monitor for both **Apple Silicon and Intel Macs**: per-core `P`/`E` clusters and Intel core/thread load, plain-English explanations of ~65 macOS processes, Activity Monitor-aligned RAM/Swap metrics, awake-time tracking, read-only SSD SMART health, a built-in **Pet Studio** (no Photoshop or CLI needed), **Services & Tunnels**, and a **Hardware & Ports** inspector with live Mac + monitor + USB-C/Thunderbolt topology, EDID refresh diagnostics, Dock A→B check (including audio output switching), peripheral batteries, and honest wattage.
 
 ![PurrCore menu bar popover](docs/screenshots/menu-panel.png)
 
@@ -19,6 +24,13 @@ Underneath sits a calm, native **RunCat alternative** and zero-root hardware mon
 ![PurrCore USB-C port inspector and pinout diagram](docs/screenshots/hardware-usbc.png)
 
 ![PurrCore built-in Pet Studio](docs/screenshots/pet-studio.png)
+
+## New in v0.10.0 (build 26)
+
+- **Native Apple Silicon (`arm64`) & Intel (`x86_64`) support:** Dual-architecture releases, Homebrew Cask, and rolling in-app updates, plus Intel-aware core/thread load (`physical` / `logical`), honest built-in & external display inspection when `IOPort` is absent, and safe signed SMC power decoding.
+- **Honest pet motion & Reduce Motion override:** Every surface now shows why the pet is running, resting, or paused; when macOS Reduce Motion pauses animation, a 1-click **Animate** button in the popover header (and Settings toggle) lets the pet keep running while popover transitions still respect Reduce Motion.
+- **Pet Studio upgrades & Share Run Card:** Click the pet in the popover to open Pet Studio; isolate a single pet on multi-subject photos with a click via Vision; enjoy subtle GPU-only micro-reactions (sleep breathing, wake stretch, click response); and export a privacy-safe 6-second animated **Run Card** (GIF/PNG) locally.
+- **Quiet hardware & localhost insights:** Detects `localhost` IPv4 vs IPv6 split-owner conflicts in **Services & Tunnels**, surfaces kernel CPU budget throttling (`IOPMCopyCPUPowerStatus`) on the Processor tab, reports macOS audio output switches during **Dock Check (A → B)**, and adds a native macOS `AppIcon.icns`.
 
 ## New in v0.9.1 (build 23)
 
@@ -33,7 +45,7 @@ PurrCore now loads hardware details on demand and releases the popover when it c
 
 ## What it does
 
-- **Menu-bar pet & CPU/GPU/RAM monitor:** Animates your pet at the pace of CPU load (resting calmly below 3%), shows Apple Silicon `P`/`E` core clusters, hardware GPU utilization (`IOAccelerator`), kernel memory pressure, and lets you display `CPU`, `GPU`, `Memory`, `Network`, `Disk`, or `Thermal` next to the pet.
+- **Menu-bar pet & CPU/GPU/RAM monitor:** Animates your pet at the pace of CPU load (resting calmly below 3%), shows Apple Silicon `P`/`E` core clusters and per-core/thread load on Intel Macs, hardware GPU utilization (`IOAccelerator`), kernel memory pressure, and lets you display `CPU`, `GPU`, `Memory`, `Network`, `Disk`, or `Thermal` next to the pet.
 - **Readable process groups:** Explains ~65 common macOS, WebKit, developer, and AI processes in plain language, groups helpers under their parent app, measures physical footprint (`ri_phys_footprint`), auto-sorts by `Memory` when `RAM` is shown in the menu bar, and offers 1-click Reveal / Quit / Force Quit for user apps.
 - **Zero-root Hardware & Ports inspector:**
   - **Connection map:** Visual topology of your Mac (`Mac mini`, `MacBook`, `Mac Studio`, `iMac`) wired to each logical USB-C / Thunderbolt / HDMI port and connected device (`ADATA SC750`, `iPad`, displays, hubs).

@@ -926,3 +926,35 @@
 "Сеть: приём и передача" = "Network: download and upload";
 "Диск: чтение и запись" = "Disk: read and write";
 "Не удалось загрузить историю ресурсов: %@" = "Could not load resource history: %@";
+
+/* v0.10.0 builder-hardware-intel */
+"Встроенный дисплей" = "Built-in display";
+"macOS не публикует карту портов на этом Mac" = "macOS does not expose a port map on this Mac";
+"Батарея не расходуется" = "Battery is not drawing power";
+"Данные о питании недоступны" = "Power readings are unavailable";
+"Ядра: %@ · потоки: %@" = "Cores: %@ · threads: %@";
+"Драйвер GPU не передаёт загрузку" = "GPU driver does not report utilization";
+"macOS ограничила доступный бюджет CPU до %@%" = "macOS limited available CPU budget to %@%";
+"Звук переключился: %@ → %@" = "Audio output switched: %@ → %@";
+"Конфликт localhost:%@ — IPv4: %@, IPv6: %@" = "Conflict on localhost:%@ — IPv4: %@, IPv6: %@";
+"Активных потоков: %@" = "Active threads: %@";
+
+/* v0.10.0 builder-pet-ux */
+"Пауза · Уменьшение движения" = "Paused · Reduce Motion";
+"Анимация выключена" = "Animation is off";
+"Питомец · статичный стикер" = "Pet · static sticker";
+"Анимировать" = "Animate";
+"Сделать своего питомца →" = "Add your own pet →";
+"Перетащи в Студию питомца лист кадров, GIF или фото либо вставь его с помощью ⌘V. PurrCore нарежет кадры, уберёт фон и выровняет лапы." = "Drag a sprite sheet, GIF, or photo into Pet Studio, or paste it with ⌘V. PurrCore slices frames, removes the background, and aligns paws.";
+"«Уменьшение движения» не приостанавливает анимацию питомца." = "Reduce Motion won’t pause pet animation.";
+"«Уменьшение движения» приостанавливает анимацию питомца." = "Reduce Motion pauses pet animation.";
+"Нажмите на питомца, чтобы выделить только его" = "Click your pet to isolate them";
+"Все объекты" = "All objects";
+"Формат" = "Format";
+"Открытка забега" = "Run card";
+"Поделиться забегом…" = "Share run card…";
+"Сохранить активного питомца и график CPU за минуту в GIF или PNG" = "Save the active pet and one minute of CPU activity as a GIF or PNG";
+"Сохранение…" = "Saving…";
+"Открытка сохранена" = "Run card saved";
+"Не удалось сохранить открытку" = "Couldn’t save run card";
+"Выделение сброшено. Проверьте предпросмотр перед применением." = "Selection cleared. Check the preview before applying.";

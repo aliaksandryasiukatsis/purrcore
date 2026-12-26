@@ -114,6 +114,23 @@ final class HardwareInspectorTests: XCTestCase {
                        .identical)
     }
 
+    func testDockAudioRequiresTwoDistinctNamesAndAcceptsOlderBaseline() throws {
+        let panel = display(offered: 60)
+        let baseline = DockComparisonSnapshot(from: panel, defaultAudioOutputName: "Speakers")
+        func compare(_ baseline: DockComparisonSnapshot, _ name: String?) -> DockComparisonResult {
+            .compare(baseline: baseline, current: .init(from: panel, defaultAudioOutputName: name),
+                     cableAlsoChanged: false)
+        }
+        XCTAssertEqual(compare(baseline, "Dock").audioSwitch?.from, "Speakers")
+        XCTAssertEqual(compare(baseline, "Dock").audioSwitch?.to, "Dock")
+        for name in [nil, "   ", "Speakers"] { XCTAssertNil(compare(baseline, name).audioSwitch) }
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(baseline)) as? [String: Any])
+        json.removeValue(forKey: "defaultAudioOutputName")
+        let old = try JSONDecoder().decode(DockComparisonSnapshot.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(old.defaultAudioOutputName)
+        XCTAssertNil(compare(old, "Dock").audioSwitch)
+    }
+
     private func display(offered: Double?, edid: Double? = nil, name: String = "External") -> DisplayInspection {
         var display = DisplayInspection(id: "external", displayID: 42, name: name, isBuiltIn: false,
                           physicalWidth: 3840, physicalHeight: 2160, activeHz: 60, macOSMaxOfferedHz: offered,
@@ -326,6 +343,10 @@ final class HardwareInspectorTests: XCTestCase {
         let dev80 = PeripheralBatteryItem(id: "mouse", name: "G304", transport: "BLE", batteryPercent: 80, isConnected: true, reportChangedAt: nil, lastSeenAt: t0)
         let r0 = cache.merge(liveDevices: [dev80], now: t0)
         XCTAssertNil(r0.first?.reportChangedAt, "Initial reading age is unknown until a delta occurs")
+
+        XCTAssertTrue(r0.first?.hasFreshBattery(at: t0) == true)
+        let unchanged = cache.merge(liveDevices: [dev80], now: t0.addingTimeInterval(601))
+        XCTAssertFalse(unchanged.first?.hasFreshBattery(at: t0.addingTimeInterval(601)) == true)
 
         let dev79 = PeripheralBatteryItem(id: "mouse", name: "G304", transport: "BLE", batteryPercent: 79, isConnected: true, reportChangedAt: nil, lastSeenAt: t1)
         let r1 = cache.merge(liveDevices: [dev79], now: t1)

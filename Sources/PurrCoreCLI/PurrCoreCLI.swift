@@ -275,13 +275,9 @@ struct PurrCoreCLI {
             let store = try openStore()
             let event = marker(kind: kind, options: options)
             if kind == .end {
-                let markers = try await store.loadTaskMarkers(since: event.timestamp.addingTimeInterval(-604_800),
-                                                              until: event.timestamp)
-                guard let begin = markers.last(where: { $0.taskID == event.taskID && $0.source == event.source }),
-                      begin.kind == .begin else {
+                guard let begin = try await store.endTask(event) else {
                     throw CLIError.usage("не найдено начало задачи")
                 }
-                try await store.addTaskMarker(event)
                 try await writeTaskReport(store: store, begin: begin, end: event, to: .standardOutput)
             } else {
                 try await store.addTaskMarker(event)
@@ -311,7 +307,7 @@ struct PurrCoreCLI {
                 try process.run()
                 process.waitUntilExit()
             } catch {
-                try? await store.addTaskMarker(marker(kind: .end, options: options))
+                _ = try? await store.endTask(marker(kind: .end, options: options))
                 throw error
             }
             let after = SwapPageCounters.read()
@@ -319,9 +315,9 @@ struct PurrCoreCLI {
             let end = marker(kind: .end, options: options)
             let status = process.terminationReason == .uncaughtSignal ? 128 + process.terminationStatus : process.terminationStatus
             do {
-                try await store.addTaskMarker(end)
+                let closedBegin = try await store.endTask(end)
                 let format = options.format ?? (isatty(STDERR_FILENO) == 1 ? .text : .json)
-                try await writeTaskReport(store: store, begin: begin, end: end, to: .standardError, file: options.reportOut,
+                try await writeTaskReport(store: store, begin: closedBegin ?? begin, end: end, to: .standardError, file: options.reportOut,
                                           format: format, swapDelta: ["in": delta?.inBytes, "out": delta?.outBytes])
             } catch {
                 FileHandle.standardError.write(Data("purrcorectl: \(error.localizedDescription)\n".utf8))

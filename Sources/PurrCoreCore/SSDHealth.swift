@@ -161,7 +161,7 @@ public enum SSDHealthFallbackParser {
         if let smartValue {
             if smartValue.contains("fail") || smartValue.contains("error") {
                 smartStatus = false
-            } else if smartValue.contains("verified") || smartValue.contains("pass") || smartValue == "ok" {
+            } else if ["verified", "pass", "passed", "ok"].contains(smartValue) {
                 smartStatus = true
             } else {
                 smartStatus = nil
@@ -231,6 +231,7 @@ public enum SSDHealthFallbackParser {
 }
 
 public struct SSDHealthNVMeMetrics: Equatable, Sendable {
+    var nativeSmartStatus: Bool { criticalWarning == 0 }
     public let criticalWarning: UInt8?
     public let temperatureC: Double?
     public let availableSparePercent: Double?
@@ -500,7 +501,7 @@ private enum NativeNVMeReader {
                 model = decodeText(identifyBytes, offset: 24, length: 40)
             }
         }
-        return Reading(metrics: metrics, model: model, smartStatus: true)
+        return Reading(metrics: metrics, model: model, smartStatus: metrics.nativeSmartStatus)
     }
 
     private static func isSMARTCapable(_ service: io_registry_entry_t) -> Bool {

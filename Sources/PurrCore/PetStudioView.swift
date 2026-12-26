@@ -10,11 +10,29 @@ private enum PetPromptTarget: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct ReplayFormatPicker: View {
+    @State private var format = UTType.gif
+    let select: (UTType) -> Void
+
+    var body: some View {
+        Picker(tr("Формат"), selection: $format) {
+            Text("GIF").tag(UTType.gif)
+            Text("PNG").tag(UTType.png)
+        }
+        .pickerStyle(.segmented)
+        .frame(width: 230)
+        .padding(8)
+        .onChange(of: format) { _, value in select(value) }
+    }
+}
+
 struct PetStudioView: View {
     @ObservedObject var model: AppModel
     let onClose: () -> Void
 
     @AppStorage(AppDefaults.appLanguage) private var appLanguage = AppLanguage.system.rawValue
+    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
+    @AppStorage(AppDefaults.animationEnabled) private var animationEnabled = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var sourceImage: CGImage?
@@ -31,6 +49,9 @@ struct PetStudioView: View {
     @State private var promptTarget: PetPromptTarget = .anyChat
     @State private var copiedPrompt = false
     @State private var showRemovedOverlay = false
+    @State private var selectionCleared = false
+    @State private var exporting = false
+    @State private var exportFeedback: String?
     @State private var processingTask: Task<Void, Never>?
 
     var body: some View {
@@ -224,6 +245,11 @@ struct PetStudioView: View {
         }
     }
 
+    private var selectionMap: PetInstanceMap? {
+        guard let processed, processed.detectedInstanceCount > 1, !isLoadingSource else { return nil }
+        return processed.instanceMap
+    }
+
     private var dropCanvas: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -256,7 +282,18 @@ struct PetStudioView: View {
                             .interpolation(.high)
                             .frame(width: drawSize.width, height: drawSize.height)
 
-                        if !sourceWasAnimated {
+                        if let map = selectionMap {
+                            Color.clear
+                                .frame(width: drawSize.width, height: drawSize.height)
+                                .contentShape(Rectangle())
+                                .allowsHitTesting(processingTask == nil)
+                                .onTapGesture { location in
+                                    let point = CGPoint(x: location.x / drawSize.width, y: location.y / drawSize.height)
+                                    guard map.instance(at: point) != nil else { return }
+                                    options.foregroundPoint = point
+                                    showRemovedOverlay = false
+                                }
+                        } else if !sourceWasAnimated {
                             GridOverlay(
                                 columns: resolvedGrid.columns,
                                 rows: resolvedGrid.rows,
@@ -267,8 +304,23 @@ struct PetStudioView: View {
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height)
                 }
+                .padding(.top, selectionMap == nil ? 0 : 32)
                 .overlay(alignment: .topLeading) {
-                    if let sourceFileName {
+                    if selectionMap != nil {
+                        HStack(spacing: 8) {
+                            Text(tr("Нажмите на питомца, чтобы выделить только его"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Button(tr("Все объекты")) {
+                                options.foregroundPoint = nil
+                                showRemovedOverlay = false
+                            }
+                            .disabled(options.foregroundPoint == nil)
+                            .controlSize(.small)
+                        }
+                        .padding(8)
+                    } else if let sourceFileName {
                         Text(sourceFileName)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -572,6 +624,12 @@ struct PetStudioView: View {
                 }
             }
 
+            if selectionCleared {
+                Text(tr("Выделение сброшено. Проверьте предпросмотр перед применением."))
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 menuBarPreviewChip(frames: previewFrames, dark: false)
                 menuBarPreviewChip(frames: previewFrames, dark: true)
@@ -589,9 +647,7 @@ struct PetStudioView: View {
                     let bigSlot = CatAsset.slotSize(for: previewFrames, height: 48)
                     AnimatedPetView(
                         cpuPercent: previewCPU,
-                        animationEnabled: true,
-                        isResting: false,
-                        reduceMotion: reduceMotion,
+                        motion: previewMotion(for: previewFrames),
                         customFrames: previewFrames
                     )
                     .frame(width: min(bigSlot.width, 136), height: bigSlot.height)
@@ -637,7 +693,7 @@ struct PetStudioView: View {
                     .foregroundStyle(.secondary)
                 Slider(value: $previewCPU, in: 10...95, step: 5)
                     .controlSize(.small)
-                Text("\(Int(previewCPU))%")
+                Text("\(Int(previewCPU.rounded()))%")
                     .font(.caption.weight(.medium))
                     .monospacedDigit()
                     .frame(width: 34, alignment: .trailing)
@@ -645,18 +701,22 @@ struct PetStudioView: View {
         }
     }
 
+    private func previewMotion(for frames: [CGImage]?) -> PetMotionState {
+        CatSpeedPolicy.motionState(animationEnabled: animationEnabled, reduceMotion: reduceMotion,
+            ignoreReduceMotion: ignoreReduceMotion, isResting: false,
+            frameCount: frames?.count ?? CatAnimationConfig.frameCount)
+    }
+
     private func menuBarPreviewChip(frames: [CGImage]?, dark: Bool) -> some View {
         let slot = CatAsset.slotSize(for: frames, height: 24)
         return HStack(spacing: 4) {
             AnimatedPetView(
                 cpuPercent: previewCPU,
-                animationEnabled: true,
-                isResting: false,
-                reduceMotion: reduceMotion,
+                motion: previewMotion(for: frames),
                 customFrames: frames
             )
             .frame(width: slot.width, height: slot.height)
-            Text("38%")
+            Text("\(Int(previewCPU.rounded()))%")
                 .font(Font(AppFonts.statusItemButton))
                 .monospacedDigit()
                 .foregroundStyle(dark ? .white : .black)
@@ -686,6 +746,14 @@ struct PetStudioView: View {
                 }
                 .controlSize(.small)
             }
+            Button {
+                Task { await shareRunCard() }
+            } label: {
+                Label(exportFeedback ?? tr("Поделиться забегом…"), systemImage: "square.and.arrow.up")
+            }
+            .controlSize(.small)
+            .disabled(exporting)
+            .help(tr("Сохранить активного питомца и график CPU за минуту в GIF или PNG"))
             Spacer()
             Button(tr("Отмена"), action: onClose)
                 .keyboardShortcut(.cancelAction)
@@ -701,6 +769,46 @@ struct PetStudioView: View {
     }
 
     // MARK: - Actions
+
+    @MainActor
+    private func shareRunCard() async {
+        guard !exporting, let window = NSApp.keyWindow else { return }
+        exporting = true
+        defer { exporting = false }
+        let panel = NSSavePanel()
+        panel.title = tr("Открытка забега")
+        panel.allowedContentTypes = [.gif]
+        panel.nameFieldStringValue = "PurrCore.gif"
+        panel.isExtensionHidden = false
+        panel.accessoryView = NSHostingView(rootView: ReplayFormatPicker { [weak panel] format in
+            guard let panel, let ext = format.preferredFilenameExtension else { return }
+            let name = panel.nameFieldStringValue as NSString
+            panel.allowedContentTypes = [format]
+            panel.nameFieldStringValue = name.deletingPathExtension + "." + ext
+        })
+        guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url,
+              let format = panel.allowedContentTypes.first else { return }
+
+        exportFeedback = tr("Сохранение…")
+        let custom = model.petAnimation
+        let points = model.petReplayPoints
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try autoreleasepool {
+                    let frames = custom ?? (0..<CatAnimationConfig.frameCount).compactMap {
+                        CatAsset.thumbnail(frame: $0, maxPixelSize: 180)
+                    }
+                    let data = try PetReplayExporter.data(format: format, frames: frames, livePoints: points)
+                    try data.write(to: url, options: .atomic)
+                }
+            }.value
+            exportFeedback = tr("Открытка сохранена")
+        } catch {
+            exportFeedback = tr("Не удалось сохранить открытку")
+        }
+        try? await Task.sleep(for: .seconds(3))
+        exportFeedback = nil
+    }
 
     private func chooseSourceFile() {
         let panel = NSOpenPanel()
@@ -816,12 +924,20 @@ struct PetStudioView: View {
                 async let decoding = decode()
                 let loaded = try await decoding
                 try Task.checkCancellation()
+                let switchedAnimationKind = sourceWasAnimated != loaded.isAnimated
                 sourceFrames = loaded.frames
                 sourceImage = loaded.frames.first
                 sourceWasAnimated = loaded.isAnimated
                 sourceFileName = label
+                processed = nil
+                selectionCleared = false
+                showRemovedOverlay = false
+                options.foregroundPoint = nil
                 options.excludedFrameIndices = []
                 options.autoOrderFrames = false
+                if switchedAnimationKind {
+                    options.gridPreset = .auto
+                }
                 isLoadingSource = false
                 processingTask = nil
                 reprocessCurrentSource(debounce: false)
@@ -853,7 +969,15 @@ struct PetStudioView: View {
                 async let rendering = PetSpriteProcessor.process(sourceFrames: frames, isAnimated: animated, options: currentOptions)
                 let result = try await rendering
                 try Task.checkCancellation()
+                guard currentOptions == options else { return }
                 processed = result
+                selectionCleared = false
+                if let point = currentOptions.foregroundPoint, result.instanceMap?.instance(at: point) == nil {
+                    // The crop or segmentation changed. The rendered result contains all objects.
+                    options.foregroundPoint = nil
+                    previewOptions = options
+                    selectionCleared = true
+                }
                 processingTask = nil
             } catch {
                 guard !Task.isCancelled else { return }

@@ -250,6 +250,28 @@ private struct LedgerStripCard: View {
     }
 }
 
+private extension SystemSnapshot {
+    func processLoad(_ sample: ProcessGroupSample) -> String {
+        hasMultipleThreadsPerCore ? MetricFormat.percent(sample.cpuPercent) : MetricFormat.processCPU(sample, totalCores: coreCount)
+    }
+
+    @ViewBuilder
+    func loadStrip(compact: Bool) -> some View {
+        let strip = CoreLoadStrip(perCoreCPU: perCoreCPU, coreClusters: coreClusters, coreCount: coreCount, compact: compact)
+        if let threadSummary {
+            let label = threadSummary + " · " + tr("Активных потоков: %@", String(busyCoreCount()))
+            strip.accessibilityLabel(label).help(label)
+        } else {
+            strip
+        }
+    }
+
+    var threadSummary: String? {
+        guard hasMultipleThreadsPerCore, let physicalCoreCount else { return nil }
+        return tr("Ядра: %@ · потоки: %@", String(physicalCoreCount), String(coreCount))
+    }
+}
+
 private struct OverviewDashboard: View {
     @ObservedObject var model: AppModel
 
@@ -276,16 +298,11 @@ private struct OverviewDashboard: View {
                 MetricHistoryCard(
                     title: tr("Процессор"),
                     value: model.snapshot.availability.cpu ? MetricFormat.percent(model.snapshot.cpuPercent) : "—",
-                    detail: tr("доля от всего Mac"),
+                    detail: model.snapshot.threadSummary ?? tr("доля от всего Mac"),
                     color: .blue,
                     trace: model.chartSeries.cpu,
                     extraHeader: {
-                        CoreLoadStrip(
-                            perCoreCPU: model.snapshot.perCoreCPU,
-                            coreClusters: model.snapshot.coreClusters,
-                            coreCount: model.snapshot.coreCount,
-                            compact: true
-                        )
+                        model.snapshot.loadStrip(compact: true)
                     }
                 )
 
@@ -297,6 +314,10 @@ private struct OverviewDashboard: View {
                         color: .indigo,
                         trace: model.chartSeries.gpu
                     )
+                } else {
+                    Text(tr("Драйвер GPU не передаёт загрузку"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 MetricHistoryCard(
@@ -329,7 +350,7 @@ private struct OverviewDashboard: View {
                         samples: Array(model.snapshot.processes.sorted { $0.cpuPercent > $1.cpuPercent }.prefix(6)),
                         isLive: true,
                         onProcessActionCompleted: { model.requestImmediateProcessRefresh() },
-                        value: { MetricFormat.processCPU($0, totalCores: model.snapshot.coreCount) }
+                        value: { model.snapshot.processLoad($0) }
                     )
                     ConsumerList(
                         title: tr("Больше всего памяти"),
@@ -643,6 +664,7 @@ private struct UsageLegend: View {
 }
 
 private struct ProcessorDashboard: View {
+    @State private var powerLimit: Int?
     @ObservedObject var model: AppModel
     @State private var scope: ProcessScope = .live
 
@@ -673,18 +695,24 @@ private struct ProcessorDashboard: View {
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 6) {
-                        Text(tr("Загрузка по ядрам"))
+                        Text(model.snapshot.threadSummary ?? tr("Загрузка по ядрам"))
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(.secondary)
-                        CoreLoadStrip(
-                            perCoreCPU: model.snapshot.perCoreCPU,
-                            coreClusters: model.snapshot.coreClusters,
-                            coreCount: model.snapshot.coreCount,
-                            compact: false
-                        )
+                        model.snapshot.loadStrip(compact: false)
                     }
                 }
                 .cardStyle()
+
+                if let powerLimit {
+                    Text(tr("macOS ограничила доступный бюджет CPU до %@%", String(powerLimit)))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if model.snapshot.gpuPercent == nil {
+                    Text(tr("Драйвер GPU не передаёт загрузку"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 LargeHistoryChart(
                     trace: model.chartSeries.cpu,
@@ -702,7 +730,7 @@ private struct ProcessorDashboard: View {
                     samples: displayedProcesses,
                     isLive: scope == .live,
                     onProcessActionCompleted: { model.requestImmediateProcessRefresh() },
-                    value: { MetricFormat.processCPU($0, totalCores: model.snapshot.coreCount) },
+                    value: { model.snapshot.processLoad($0) },
                     headerAccessory: {
                         Picker(tr("Режим"), selection: $scope) {
                             ForEach(ProcessScope.allCases) { item in
@@ -717,6 +745,13 @@ private struct ProcessorDashboard: View {
                 )
             }
             .padding(18)
+        }
+        .task {
+            powerLimit = nil
+            for await limit in CPUPowerLimitInspector.updates() {
+                if Task.isCancelled { break }
+                powerLimit = limit
+            }
         }
         .onChange(of: scope, initial: true) { _, value in
             model.setHistoricalProcesses(value == .history, section: .cpu)

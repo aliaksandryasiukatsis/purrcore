@@ -38,18 +38,22 @@ enum CatAsset {
         return image
     }
 
+    nonisolated static func thumbnail(frame: Int, maxPixelSize: Int) -> CGImage? {
+        guard let url = PurrCoreResources.bundle.url(forResource: "cat_\(frame)", withExtension: "png"),
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as CFDictionary)
+    }
+
     // Decode directly to the menu's backing pixels. A larger preview owns its
     // original frames only while mounted, not for the lifetime of the app.
     static func cgFrames(maxPixelSize: Int? = nil) -> [CGImage] {
         (0..<CatAnimationConfig.frameCount).compactMap { frame in
-            if let maxPixelSize,
-               let url = PurrCoreResources.bundle.url(forResource: "cat_\(frame)", withExtension: "png"),
-               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-               let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                   kCGImageSourceCreateThumbnailFromImageAlways: true,
-                   kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                   kCGImageSourceShouldCacheImmediately: true
-               ] as CFDictionary) {
+            if let maxPixelSize, let thumbnail = thumbnail(frame: frame, maxPixelSize: maxPixelSize) {
                 return thumbnail
             }
             let image = Self.image(frame: frame)
@@ -80,42 +84,16 @@ struct PetFrameImage: View {
 /// Settings preview never trigger SwiftUI layout passes or display-link CPU spikes.
 struct AnimatedPetView: NSViewRepresentable {
     let cpuPercent: Double
-    let animationEnabled: Bool
-    let isResting: Bool
-    let reduceMotion: Bool
+    let motion: PetMotionState
     let customFrames: [CGImage]?
-    @AppStorage(AppDefaults.ignoreReduceMotion) private var ignoreReduceMotion = false
-
-    init(
-        cpuPercent: Double,
-        animationEnabled: Bool,
-        isResting: Bool = false,
-        reduceMotion: Bool,
-        customFrames: [CGImage]?
-    ) {
-        self.cpuPercent = cpuPercent
-        self.animationEnabled = animationEnabled
-        self.isResting = isResting
-        self.reduceMotion = reduceMotion
-        self.customFrames = customFrames
-    }
+    var hop = false
 
     func makeNSView(context: Context) -> AnimatedPetNSView {
         AnimatedPetNSView()
     }
 
     func updateNSView(_ view: AnimatedPetNSView, context: Context) {
-        view.update(
-            customFrames: customFrames,
-            cpuPercent: cpuPercent,
-            shouldAnimate: CatSpeedPolicy.shouldAnimate(
-                animationEnabled: animationEnabled,
-                reduceMotion: reduceMotion,
-                ignoreReduceMotion: ignoreReduceMotion,
-                isResting: isResting
-            ),
-            isResting: isResting
-        )
+        view.update(customFrames: customFrames, cpuPercent: cpuPercent, motion: motion, hop: hop)
     }
 
     static func dismantleNSView(_ view: AnimatedPetNSView, coordinator: ()) {
@@ -127,10 +105,8 @@ struct AnimatedPetView: NSViewRepresentable {
 final class AnimatedPetNSView: NSView {
     private let petLayer = CALayer()
     private var previewFrames: [CGImage]?
-    private var currentFrameCount = 0
-    private var currentFirstFrame: CGImage?
-    private var currentSpeed: Float?
-    private var currentResting: Bool?
+    private let playback = PetLayerPlayback()
+    private var hopping = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -139,6 +115,12 @@ final class AnimatedPetNSView: NSView {
         petLayer.minificationFilter = .trilinear
         petLayer.magnificationFilter = .linear
         layer?.addSublayer(petLayer)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
+            name: NSWorkspace.didWakeNotification, object: nil)
+    }
+
+    @objc private func didWake() {
+        playback.stretch(on: petLayer)
     }
 
     @available(*, unavailable)
@@ -170,6 +152,7 @@ final class AnimatedPetNSView: NSView {
     }
 
     func dismantle() {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         petLayer.removeAllAnimations()
@@ -177,10 +160,9 @@ final class AnimatedPetNSView: NSView {
         petLayer.removeFromSuperlayer()
         CATransaction.commit()
         previewFrames = nil
-        currentFirstFrame = nil
     }
 
-    func update(customFrames: [CGImage]?, cpuPercent: Double, shouldAnimate: Bool, isResting: Bool) {
+    func update(customFrames: [CGImage]?, cpuPercent: Double, motion: PetMotionState, hop: Bool) {
         let frames: [CGImage]
         if let customFrames, !customFrames.isEmpty {
             previewFrames = nil
@@ -189,45 +171,57 @@ final class AnimatedPetNSView: NSView {
             frames = previewFrames ?? CatAsset.cgFrames()
             previewFrames = frames
         }
-        let framesChanged = frames.count != currentFrameCount || frames.first !== currentFirstFrame
-        if framesChanged {
-            currentFrameCount = frames.count
-            currentFirstFrame = frames.first
-            petLayer.removeAnimation(forKey: "petRun")
-            currentSpeed = nil
-            currentResting = nil
-        }
+        playback.update(petLayer, frames: frames, cpuPercent: cpuPercent, motion: motion)
+        if hop && !hopping { playback.hop(on: petLayer) }
+        hopping = hop
+    }
+}
 
-        guard shouldAnimate, !frames.isEmpty else {
-            petLayer.removeAnimation(forKey: "petRun")
-            if !frames.isEmpty {
-                let idx = isResting ? min(CatSpeedPolicy.restingFrameIndex, frames.count - 1) : 0
-                petLayer.contents = frames[idx]
-            } else {
-                petLayer.contents = nil
-            }
+/// The status item and previews share one playback policy. Transforms reuse the sprite's
+/// contents; no timer, display link, or second backing layer is needed.
+@MainActor
+private final class PetLayerPlayback {
+    private var state: PetMotionState?
+    private weak var firstFrame: CGImage?
+    private var frameCount = 0
+    private var currentSpeed: Float?
+
+    func update(_ petLayer: CALayer, frames: [CGImage], cpuPercent: Double, motion: PetMotionState) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let framesChanged = frames.count != frameCount || frames.first !== firstFrame
+        let previous = framesChanged ? nil : state
+        let next: PetMotionState = frames.count > 1 ? motion : .staticPet
+        if previous != next {
+            state = next
+            frameCount = frames.count
+            firstFrame = frames.first
+            petLayer.removeAllAnimations()
             petLayer.speed = 1
             petLayer.timeOffset = 0
             petLayer.beginTime = 0
             currentSpeed = nil
-            currentResting = isResting
-            return
+            let index = next == .resting ? CatSpeedPolicy.restingFrameIndex : 0
+            petLayer.contents = frames.isEmpty ? nil : frames[min(index, frames.count - 1)]
+            if next == .resting {
+                let breath = CAKeyframeAnimation(keyPath: "transform.scale.y")
+                breath.values = [1, 1.03, 1, 1]
+                breath.keyTimes = [0, 0.15, 0.32, 1]
+                breath.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 3)
+                breath.duration = 9
+                breath.repeatCount = .infinity
+                petLayer.add(breath, forKey: "breath")
+            }
         }
+        guard next == .running else { return }
 
         let interval = CatSpeedPolicy.frameInterval(cpuPercent: cpuPercent)
         let rawSpeed = Float(CatAnimationConfig.baseFrameInterval / interval)
         let speed = (rawSpeed * 20).rounded() / 20
 
-        // Always keep a backing frame on the model layer so offscreen captures (and pre-animation
-        // frames) render the cat sprite crisply while CAKeyframeAnimation drives live playback.
-        if petLayer.contents == nil || framesChanged {
-            petLayer.contents = frames[min(2, frames.count - 1)]
-        }
-
         if petLayer.animation(forKey: "petRun") == nil {
-            petLayer.speed = 1
-            petLayer.timeOffset = 0
-            petLayer.beginTime = 0
             let animation = CAKeyframeAnimation(keyPath: "contents")
             animation.values = frames
             animation.calculationMode = .discrete
@@ -243,6 +237,24 @@ final class AnimatedPetNSView: NSView {
         petLayer.beginTime = now
         petLayer.speed = speed
         currentSpeed = speed
+        if previous == .resting { stretch(on: petLayer) }
+    }
+
+    func stretch(on layer: CALayer) {
+        guard state?.allowsReactions == true else { return }
+        let stretch = CAKeyframeAnimation(keyPath: "transform.scale.x")
+        stretch.values = [1, 1.065, 0.99, 1]
+        // The layer clock also controls running speed; keep gestures in wall-clock time.
+        stretch.duration = 0.35 * Double(layer.speed)
+        layer.add(stretch, forKey: "wakeStretch")
+    }
+
+    func hop(on layer: CALayer) {
+        guard state?.allowsReactions == true else { return }
+        let nod = CAKeyframeAnimation(keyPath: "transform.rotation")
+        nod.values = [0, -0.09, 0.035, 0]
+        nod.duration = 0.28 * Double(layer.speed)
+        layer.add(nod, forKey: "petNod")
     }
 }
 
@@ -421,6 +433,7 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
             onOpenDashboard: { _, _ in },
             onOpenSSDHealth: {},
             onOpenSettings: {},
+            onOpenPetStudio: {},
             onQuit: {}
         )
         let menuSizer = NSHostingView(rootView: menuPanelView.frame(width: 404))
@@ -610,6 +623,7 @@ final class PurrCoreAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func systemDidWake(_ notification: Notification) {
         AppServices.shared.model.handleSystemDidWake()
+        statusController?.petDidWake()
     }
 
     @objc private func systemWillPowerOff(_ notification: Notification) {
@@ -631,7 +645,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
     private let catLayer = CALayer()
     private var menuFrames: [CGImage] = []
     private var builtInPixelWidth: Int?
-    private var animationSpeed: Float?
+    private let playback = PetLayerPlayback()
     private var lastTitleRefresh = Date.distantPast
     private var cachedStatusMetric: String
     private var cachedAnimationEnabled: Bool
@@ -711,12 +725,7 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                 let announcement = state.message
                 NSAccessibility.post(element: button, notification: .announcementRequested,
                     userInfo: [.announcement: announcement, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
-                guard CatSpeedPolicy.shouldAnimate(
-                    animationEnabled: cachedAnimationEnabled,
-                    reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-                    ignoreReduceMotion: cachedIgnoreReduceMotion,
-                    isResting: false
-                ) else { return }
+                guard motionState().allowsReactions else { return }
                 let nod = CAKeyframeAnimation(keyPath: "transform.rotation")
                 nod.values = [0, -0.12, 0]
                 nod.duration = 0.45
@@ -725,10 +734,9 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             .store(in: &subscriptions)
 
         model.$isPetResting
-            .sink { [weak self] _ in
+            .sink { [weak self] resting in
                 guard let self else { return }
-                self.animationSpeed = nil
-                self.refreshAnimation(cpuPercent: self.model.snapshot.cpuPercent)
+                self.refreshAnimation(cpuPercent: self.model.snapshot.cpuPercent, resting: resting)
             }
             .store(in: &subscriptions)
 
@@ -760,7 +768,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
             .sink { [weak self] _ in
                 guard let self else { return }
                 self.catLayer.removeAnimation(forKey: "exitNod")
-                self.animationSpeed = nil
                 self.refreshAnimation(cpuPercent: self.model.snapshot.cpuPercent)
             }
             .store(in: &subscriptions)
@@ -917,6 +924,11 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
                     guard let self, let popover, self.popover === popover else { return }
                     closePopover()
                     openSettings()
+                },
+                onOpenPetStudio: { [weak self, weak popover] in
+                    guard let self, let popover, self.popover === popover, popover.isShown else { return }
+                    closePopover()
+                    AppServices.shared.petStudioController.show(model: model)
                 },
                 onQuit: { NSApp.terminate(nil) }
             )
@@ -1101,7 +1113,6 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
         }
         if animationChanged {
             if !currentAnimation { catLayer.removeAnimation(forKey: "exitNod") }
-            animationSpeed = nil
             refreshAnimation(cpuPercent: model.snapshot.cpuPercent)
         }
     }
@@ -1127,61 +1138,25 @@ final class StatusItemController: NSObject, NSPopoverDelegate {
 
     private func setMenuFrames(_ frames: [CGImage]) {
         menuFrames = frames
-        catLayer.removeAnimation(forKey: "catRun")
-        catLayer.contents = frames.first
-        animationSpeed = nil
         refreshAnimation(cpuPercent: model.snapshot.cpuPercent)
     }
 
-    private func refreshAnimation(cpuPercent: Double) {
-        let frames = menuFrames
-        let resting = model.isPetResting
-        let shouldAnimate = CatSpeedPolicy.shouldAnimate(
+    func petDidWake() {
+        playback.stretch(on: catLayer)
+    }
+
+    private func motionState(resting: Bool? = nil) -> PetMotionState {
+        CatSpeedPolicy.motionState(
             animationEnabled: cachedAnimationEnabled,
             reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
             ignoreReduceMotion: cachedIgnoreReduceMotion,
-            isResting: resting
+            isResting: resting ?? model.isPetResting,
+            frameCount: menuFrames.count
         )
-        guard shouldAnimate, !frames.isEmpty else {
-            catLayer.removeAnimation(forKey: "catRun")
-            if !frames.isEmpty {
-                let idx = resting ? min(CatSpeedPolicy.restingFrameIndex, frames.count - 1) : 0
-                catLayer.contents = frames[idx]
-            } else {
-                catLayer.contents = nil
-            }
-            resetAnimationTiming()
-            animationSpeed = nil
-            return
-        }
-
-        let interval = CatSpeedPolicy.frameInterval(cpuPercent: cpuPercent)
-        let rawSpeed = Float(CatAnimationConfig.baseFrameInterval / interval)
-        let speed = (rawSpeed * 20).rounded() / 20
-
-        if catLayer.animation(forKey: "catRun") == nil {
-            resetAnimationTiming()
-            let animation = CAKeyframeAnimation(keyPath: "contents")
-            animation.values = frames
-            animation.calculationMode = .discrete
-            animation.duration = CatAnimationConfig.baseFrameInterval * Double(frames.count)
-            animation.repeatCount = .infinity
-            animation.isRemovedOnCompletion = false
-            catLayer.add(animation, forKey: "catRun")
-        }
-
-        guard animationSpeed != speed else { return }
-        let currentTime = CACurrentMediaTime()
-        catLayer.timeOffset = catLayer.convertTime(currentTime, from: nil)
-        catLayer.beginTime = currentTime
-        catLayer.speed = speed
-        animationSpeed = speed
     }
 
-    private func resetAnimationTiming() {
-        catLayer.speed = 1
-        catLayer.timeOffset = 0
-        catLayer.beginTime = 0
+    private func refreshAnimation(cpuPercent: Double, resting: Bool? = nil) {
+        playback.update(catLayer, frames: menuFrames, cpuPercent: cpuPercent, motion: motionState(resting: resting))
     }
 
     private func layoutCatLayer(in button: NSStatusBarButton) {

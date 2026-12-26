@@ -49,6 +49,7 @@ public enum PetBackgroundRemovalMode: String, CaseIterable, Identifiable, Sendab
 }
 
 public struct PetImportOptions: Equatable, Sendable {
+    public var foregroundPoint: CGPoint?
     public var gridPreset: PetGridPreset
     public var customColumns: Int
     public var customRows: Int
@@ -94,7 +95,30 @@ public struct PetImportOptions: Equatable, Sendable {
     }
 }
 
+/// A copy of the small label plane only, never a Vision observation, handler or CVPixelBuffer.
+public struct PetInstanceMap: Sendable {
+    let labels: Data
+    let width: Int
+    let height: Int
+    let bytesPerRow: Int
+    let instances: IndexSet
+    let sourceRect: CGRect
+
+    /// The canvas and Vision's label rows both start at the top left. The single cell
+    /// may have been inset before segmentation, but the canvas shows the full source.
+    public func instance(at point: CGPoint) -> Int? {
+        guard instances.count > 1, sourceRect.contains(point), width > 0, height > 0 else { return nil }
+        let x = Int((point.x - sourceRect.minX) / sourceRect.width * CGFloat(width))
+        let y = Int((point.y - sourceRect.minY) / sourceRect.height * CGFloat(height))
+        guard x >= 0, x < width, y >= 0, y < height else { return nil }
+        let value = Int(labels[y * bytesPerRow + x])
+        return value != 0 && instances.contains(value) ? value : nil
+    }
+}
+
 public struct PetProcessedSprite: @unchecked Sendable {
+    public let instanceMap: PetInstanceMap?
+    public let detectedInstanceCount: Int
     public let frames: [CGImage]
     public let allExtractedFrames: [CGImage]
     public let activeFrameIndices: [Int]
@@ -210,10 +234,20 @@ public enum PetSpriteProcessor {
         var didRemoveBackground = false
         var backgroundGuardTriggered = false
         var removedOverlayImage: CGImage?
+        var instanceMap: PetInstanceMap?
+        var detectedInstanceCount = 0
 
         for (index, cell) in rawCells.enumerated() {
             try Task.checkCancellation()
-            let result = try removeBackgroundIfNeeded(from: cell, options: options)
+            let sourceRect = detectedSinglePhoto ? CGRect(
+                x: CGFloat(first.width - cell.width) / (2 * CGFloat(first.width)),
+                y: CGFloat(first.height - cell.height) / (2 * CGFloat(first.height)),
+                width: CGFloat(cell.width) / CGFloat(first.width),
+                height: CGFloat(cell.height) / CGFloat(first.height)
+            ) : nil
+            let result = try removeBackgroundIfNeeded(from: cell, options: options, sourceRect: sourceRect)
+            instanceMap = result.instanceMap
+            detectedInstanceCount = result.instanceCount
             try Task.checkCancellation()
             didRemoveBackground = didRemoveBackground || result.removed
             backgroundGuardTriggered = backgroundGuardTriggered || result.guardTriggered
@@ -281,6 +315,8 @@ public enum PetSpriteProcessor {
         let strip = try composeHorizontalStrip(from: finalFrames)
         try Task.checkCancellation()
         return PetProcessedSprite(
+            instanceMap: instanceMap,
+            detectedInstanceCount: detectedInstanceCount,
             frames: finalFrames,
             allExtractedFrames: allNormalizedFrames,
             activeFrameIndices: finalIndices,
@@ -519,32 +555,38 @@ public enum PetSpriteProcessor {
         let image: CGImage
         let removed: Bool
         let guardTriggered: Bool
+        var instanceMap: PetInstanceMap?
+        var instanceCount = 0
     }
 
     private static func removeBackgroundIfNeeded(
         from image: CGImage,
-        options: PetImportOptions
+        options: PetImportOptions, sourceRect: CGRect?
     ) throws -> BackgroundRemovalResult {
         switch options.backgroundMode {
         case .none:
             return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
         case .visionSubject:
-            if let masked = applyVisionForegroundMask(to: image) {
-                return BackgroundRemovalResult(image: masked, removed: true, guardTriggered: false)
+            if let masked = applyVisionForegroundMask(to: image, sourceRect: sourceRect, point: options.foregroundPoint) {
+                return masked
             }
             return try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .solidBorder:
             return try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
         case .auto:
-            if hasTransparentBorder(image) {
-                return BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
-            }
-            let flood = try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
+            var flood = hasTransparentBorder(image)
+                ? BackgroundRemovalResult(image: image, removed: false, guardTriggered: false)
+                : try applyBorderFloodFill(to: image, tolerance: options.backgroundTolerance)
             try Task.checkCancellation()
-            if flood.guardTriggered {
-                // White cat on white blanket / black cat on dark floor: fall back to Vision foreground mask.
-                if let masked = applyVisionForegroundMask(to: image) {
-                    return BackgroundRemovalResult(image: masked, removed: true, guardTriggered: true)
+            // Auto retains its original cutout for one subject. For single photos, also
+            // check for multiple subjects even when border removal seemed successful.
+            if sourceRect != nil || flood.guardTriggered {
+                let vision = applyVisionForegroundMask(to: image, sourceRect: sourceRect,
+                    point: options.foregroundPoint, fallback: flood.guardTriggered ? nil : flood)
+                if let vision {
+                    flood = BackgroundRemovalResult(image: vision.image, removed: vision.removed,
+                        guardTriggered: flood.guardTriggered, instanceMap: vision.instanceMap,
+                        instanceCount: vision.instanceCount)
                 }
             }
             return flood
@@ -1030,22 +1072,46 @@ public enum PetSpriteProcessor {
         return result
     }
 
-    private static func applyVisionForegroundMask(to image: CGImage) -> CGImage? {
-        let request = VNGenerateForegroundInstanceMaskRequest()
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-            guard let observation = request.results?.first else { return nil }
-            let maskedBuffer = try observation.generateMaskedImage(
-                ofInstances: observation.allInstances,
-                from: handler,
-                croppedToInstancesExtent: false
-            )
-            let ciImage = CIImage(cvPixelBuffer: maskedBuffer)
-            let context = CIContext(options: [.useSoftwareRenderer: false])
-            return context.createCGImage(ciImage, from: ciImage.extent)
-        } catch {
-            return nil
+    private static func applyVisionForegroundMask(
+        to image: CGImage, sourceRect: CGRect?, point: CGPoint?, fallback: BackgroundRemovalResult? = nil
+    ) -> BackgroundRemovalResult? {
+        autoreleasepool {
+            let request = VNGenerateForegroundInstanceMaskRequest()
+            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+            do {
+                try handler.perform([request])
+                guard !Task.isCancelled, let observation = request.results?.first else { return nil }
+                let instances = observation.allInstances
+                if instances.count <= 1, var fallback {
+                    fallback.instanceCount = instances.count
+                    return fallback
+                }
+                var map: PetInstanceMap?
+                if let sourceRect, instances.count > 1 {
+                    let buffer = observation.instanceMask
+                    guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_OneComponent8,
+                          CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
+                    defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+                    guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+                    let height = CVPixelBufferGetHeight(buffer), stride = CVPixelBufferGetBytesPerRow(buffer)
+                    map = PetInstanceMap(labels: Data(bytes: base, count: height * stride),
+                        width: CVPixelBufferGetWidth(buffer), height: height, bytesPerRow: stride,
+                        instances: instances, sourceRect: sourceRect)
+                }
+                let hit = point.flatMap { map?.instance(at: $0) }
+                let maskedBuffer = try observation.generateMaskedImage(
+                    ofInstances: hit.map { IndexSet(integer: $0) } ?? instances,
+                    from: handler, croppedToInstancesExtent: false
+                )
+                let ciImage = CIImage(cvPixelBuffer: maskedBuffer)
+                let context = CIContext(options: [.useSoftwareRenderer: false])
+                guard let cutout = context.createCGImage(ciImage, from: ciImage.extent,
+                    format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB(), deferred: false) else { return nil }
+                return BackgroundRemovalResult(image: cutout, removed: true, guardTriggered: false,
+                    instanceMap: map, instanceCount: sourceRect == nil ? 0 : instances.count)
+            } catch {
+                return nil
+            }
         }
     }
 

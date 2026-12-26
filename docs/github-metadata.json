@@ -1,9 +1,11 @@
 {
   "name": "purrcore",
-  "description": "Keep your own pet running in your macOS menu bar all day — paired with a lightweight CPU/GPU/RAM/SSD monitor, Pet Studio, zero-root USB-C/Thunderbolt port map, and EDID/Dock diagnostics.",
-  "description_ru": "Твой любимый питомец всегда на экране в строке меню macOS — плюс лёгкий монитор CPU/GPU/RAM/SSD, Студия питомца, карта портов USB-C/Thunderbolt без root и диагностика EDID/дока.",
+  "description": "Keep your own pet running in your macOS menu bar all day (Apple Silicon & Intel, macOS 14+) — lightweight CPU/GPU/RAM/SSD monitor, Pet Studio, zero-root USB-C/EDID ports, and Services & Tunnels.",
+  "description_ru": "Твой любимый питомец в строке меню macOS (Apple Silicon и Intel, macOS 14+) — лёгкий монитор CPU/GPU/RAM/SSD, Студия питомца, карта портов USB-C/EDID и «Службы и туннели» без root.",
   "topics": [
     "macos",
+    "apple-silicon",
+    "intel-mac",
     "swift",
     "swiftui",
     "appkit",

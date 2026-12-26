@@ -17,6 +17,7 @@ struct HardwareDashboard: View {
     @State private var peripheralsExpanded = false
     @State private var powerExpanded = false
     @State private var dockCableChanged = false
+    @State private var currentAudioOutput: String?
 
     @State private var showHAConfig = false
     @State private var haBaseURL = ""
@@ -130,7 +131,7 @@ struct HardwareDashboard: View {
     }
 
     private var unmappedDisplays: [DisplayInspection] {
-        hardware.displays.filter { !$0.isBuiltIn && $0.matchedPortID == nil }
+        hardware.displays.filter { $0.matchedPortID == nil }
     }
 
     private func linkedDisplay(for port: USBCPortInspection) -> DisplayInspection? {
@@ -154,6 +155,11 @@ struct HardwareDashboard: View {
                 }
             }
 
+            if hardware.ports.isEmpty {
+                Text(tr("macOS не публикует карту портов на этом Mac"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             if hardware.ports.isEmpty && hardware.displays.isEmpty {
                 Text(tr("Нет данных о портах или дисплеях."))
                     .font(.callout)
@@ -427,6 +433,10 @@ struct HardwareDashboard: View {
         .accessibilityLabel("\(portDisplayTitle(port)), \(primaryDeviceName(for: port, linkedDisplay: display))")
     }
 
+    private func displayTitle(_ display: DisplayInspection) -> String {
+        display.isBuiltIn ? tr("Встроенный дисплей") : display.name
+    }
+
     private func unmappedDisplayRow(_ display: DisplayInspection) -> some View {
         let selected = selection == .display(display.id)
         let warningText = displayBranchWarning(display)
@@ -449,7 +459,7 @@ struct HardwareDashboard: View {
                     .frame(width: 16)
 
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(display.name)
+                    Text(displayTitle(display))
                         .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
                     if let warningText {
@@ -463,7 +473,8 @@ struct HardwareDashboard: View {
                                 .foregroundStyle(.orange)
                         }
                     } else {
-                        Text(tr("Порт не определён") + " · " + resolutionText(display.physicalWidth, display.physicalHeight))
+                        let prefix = display.isBuiltIn ? "" : tr("Порт не определён") + " · "
+                        Text(prefix + resolutionText(display.physicalWidth, display.physicalHeight))
                             .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -485,7 +496,7 @@ struct HardwareDashboard: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(display.name), \(tr("Порт не определён"))")
+        .accessibilityLabel(display.isBuiltIn ? displayTitle(display) : "\(display.name), \(tr("Порт не определён"))")
     }
 
     // MARK: - Quiet Disclosure Rows Below Map (Peripherals & Honest Power)
@@ -542,7 +553,7 @@ struct HardwareDashboard: View {
                                     Text("\(pct)%")
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .monospacedDigit()
-                                        .foregroundStyle(pct <= 15 ? .orange : .primary)
+                                        .foregroundStyle(pct <= 15 && device.hasFreshBattery(at: .now) ? .orange : .primary)
                                 } else {
                                     Text(tr("не передаётся"))
                                         .font(.caption)
@@ -560,7 +571,7 @@ struct HardwareDashboard: View {
 
     private var peripheralsSummaryInline: String {
         let withPct = hardware.peripherals.compactMap { item -> (String, Int)? in
-            guard item.isConnected, let pct = item.batteryPercent else { return nil }
+            guard item.hasFreshBattery(at: .now), let pct = item.batteryPercent else { return nil }
             return (item.name, pct)
         }
         if let low = withPct.min(by: { $0.1 < $1.1 }) {
@@ -612,13 +623,14 @@ struct HardwareDashboard: View {
     private var powerSummaryInline: String {
         switch hardware.builtInPower {
         case let .batteryFlow(watts, isCharging, _):
+            if hardware.builtInPower.isIdle { return tr("Батарея не расходуется") }
             let dir = isCharging ? tr("заряд") : tr("разряд")
             return "\(dir) \(String(format: "%.1f", watts)) \(tr("Вт"))"
         case .unavailableOnDesktop, .unavailable:
             if let plug = hardware.externalPlug, plug.errorMessage == nil {
                 return "\(plug.label) · \(String(format: "%.1f", plug.watts)) \(tr("Вт"))"
             }
-            return tr("нет встроенного датчика")
+            return hardware.builtInPower == .unavailable ? tr("Данные о питании недоступны") : tr("нет встроенного датчика")
         }
     }
 
@@ -628,7 +640,7 @@ struct HardwareDashboard: View {
         case let .batteryFlow(watts, isCharging, adapterWatts):
             HStack(spacing: 16) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(isCharging ? tr("Батарея заряжается") : tr("Батарея отдаёт"))
+                    Text(hardware.builtInPower.isIdle ? tr("Батарея не расходуется") : (isCharging ? tr("Батарея заряжается") : tr("Батарея отдаёт")))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Text(String(format: "%.1f %@", watts, tr("Вт")))
@@ -649,7 +661,11 @@ struct HardwareDashboard: View {
             Text(tr("Поток через батарею из одного снимка напряжения и тока (V × I), не суммарный расход от розетки."))
                 .font(.caption2)
                 .foregroundStyle(.secondary)
-        case .unavailableOnDesktop, .unavailable:
+        case .unavailable:
+            Text(tr("Данные о питании недоступны"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        case .unavailableOnDesktop:
             Text(tr("Встроенное измерение энергопотребления недоступно на настольном Mac без root — PurrCore не выдаёт сумму CPU+GPU за расход всего Mac."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -797,11 +813,13 @@ struct HardwareDashboard: View {
     private func displayOnlyInspector(_ display: DisplayInspection) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(display.name)
+                Text(displayTitle(display))
                     .font(.system(size: 16, weight: .semibold))
-                Text(tr("Порт не определён"))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if !display.isBuiltIn {
+                    Text(tr("Порт не определён"))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             displayHeadline(display)
             Divider()
@@ -1004,7 +1022,7 @@ struct HardwareDashboard: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else if let baseline = model.dockBaseline {
-                let currentSnap = DockComparisonSnapshot(from: display)
+                let currentSnap = DockComparisonSnapshot(from: display, defaultAudioOutputName: currentAudioOutput)
                 let diff = DockComparisonResult.compare(
                     baseline: baseline,
                     current: currentSnap,
@@ -1013,6 +1031,11 @@ struct HardwareDashboard: View {
                 VStack(alignment: .leading, spacing: 5) {
                     kvRow(tr("Снимок A"), "\(resolutionText(baseline.physicalWidth, baseline.physicalHeight)) · \(baseline.macOSMaxOfferedHz.map(formatHz) ?? "—")")
                     kvRow(tr("Сейчас (B)"), "\(resolutionText(currentSnap.physicalWidth, currentSnap.physicalHeight)) · \(currentSnap.macOSMaxOfferedHz.map(formatHz) ?? "—")")
+                    if let audio = diff.audioSwitch {
+                        Text(tr("Звук переключился: %@ → %@", audio.from, audio.to))
+                            .font(.caption)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     Toggle(tr("Кабель тоже менялся"), isOn: $dockCableChanged)
                         .toggleStyle(.checkbox)
                         .controlSize(.small)
@@ -1021,6 +1044,11 @@ struct HardwareDashboard: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                .task(id: hardware.capturedAt) {
+                    currentAudioOutput = nil
+                    let name = await Task.detached { DockComparisonSnapshot.readDefaultAudioOutputName() }.value
+                    if !Task.isCancelled { currentAudioOutput = name }
                 }
             } else {
                 Text(tr("Запомни текущее подключение (например, через док), затем переткни монитор напрямую для сравнения."))

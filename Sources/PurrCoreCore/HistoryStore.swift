@@ -136,6 +136,26 @@ public actor HistoryStore {
         }
     }
 
+    /// Serialize competing CLI connections, including an older request that acquired the lock last.
+    public func endTask(_ end: TaskMarker) throws -> TaskMarker? {
+        guard end.kind == .end else { return nil }
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let markers = try loadTaskMarkers(since: end.timestamp.addingTimeInterval(-604_800), until: .distantFuture)
+            let latest = markers.last { $0.taskID == end.taskID && $0.source == end.source }
+            guard let begin = latest, begin.kind == .begin, begin.timestamp <= end.timestamp else {
+                try execute("ROLLBACK;")
+                return nil
+            }
+            try addTaskMarker(end)
+            try execute("COMMIT;")
+            return begin
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
     public func addTaskMarker(_ marker: TaskMarker) throws {
         let sql = """
         INSERT OR REPLACE INTO task_markers (id, source, task_id, label, kind, timestamp)
@@ -472,7 +492,7 @@ public actor HistoryStore {
         SELECT id, source, task_id, label, kind, timestamp
         FROM task_markers
         WHERE timestamp >= ? AND timestamp <= ?
-        ORDER BY timestamp ASC;
+        ORDER BY timestamp ASC, rowid ASC;
         """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }

@@ -169,7 +169,7 @@ enum ExternalSSDParsing {
         guard let text = value as? String else { return nil }
         let lower = text.lowercased()
         if lower.contains("fail") || lower.contains("error") { return false }
-        if lower.contains("verified") || lower.contains("pass") { return true }
+        if ["verified", "pass", "passed"].contains(lower) { return true }
         return nil
     }
 

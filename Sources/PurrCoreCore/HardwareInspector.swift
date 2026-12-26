@@ -1,3 +1,4 @@
+import CoreAudio
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -277,7 +278,28 @@ public struct DockComparisonSnapshot: Equatable, Codable, Sendable {
     public let supportsHDR: Bool?
     public let supportsVRR: Bool?
 
-    public init(from display: DisplayInspection, capturedAt: Date = Date()) {
+    public let defaultAudioOutputName: String?
+
+    public static func readDefaultAudioOutputName() -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+        )
+        var device = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                         &size, &device) == noErr, device != kAudioObjectUnknown else { return nil }
+        address.mSelector = kAudioObjectPropertyName
+        var name: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout.size(ofValue: name))
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr,
+              let name else { return nil }
+        return name.takeRetainedValue() as String
+    }
+
+    public init(from display: DisplayInspection, capturedAt: Date = Date(),
+                defaultAudioOutputName: String? = DockComparisonSnapshot.readDefaultAudioOutputName()) {
+        self.defaultAudioOutputName = defaultAudioOutputName?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.modeEvidenceVersion = 2
         self.dockIdentity = display.dockIdentity
         self.capturedAt = capturedAt
@@ -309,6 +331,11 @@ public struct DockComparisonResult: Equatable, Sendable {
 
     public let baseline: DockComparisonSnapshot
     public let current: DockComparisonSnapshot
+    public var audioSwitch: (from: String, to: String)? {
+        guard let a = baseline.defaultAudioOutputName, let b = current.defaultAudioOutputName,
+              !a.isEmpty, !b.isEmpty, a != b else { return nil }
+        return (a, b)
+    }
     public let cableAlsoChanged: Bool
     public let outcome: Outcome
 
@@ -647,6 +674,14 @@ public struct PeripheralBatteryItem: Identifiable, Equatable, Codable, Sendable 
     /// When the reported percentage was actually observed to change (nil if never observed changing or no battery report).
     public let reportChangedAt: Date?
     public let lastSeenAt: Date
+    // First observation is not a measured change. Don't refresh it on cache hits.
+    fileprivate let firstSeenAt: Date?
+
+    public func hasFreshBattery(at now: Date) -> Bool {
+        isConnected && batteryPercent != nil &&
+            (0..<600).contains(now.timeIntervalSince(lastSeenAt)) &&
+            (0..<600).contains(now.timeIntervalSince(reportChangedAt ?? firstSeenAt ?? lastSeenAt))
+    }
 
     public init(
         id: String,
@@ -655,7 +690,8 @@ public struct PeripheralBatteryItem: Identifiable, Equatable, Codable, Sendable 
         batteryPercent: Int?,
         isConnected: Bool,
         reportChangedAt: Date?,
-        lastSeenAt: Date
+        lastSeenAt: Date,
+        firstSeenAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -664,6 +700,7 @@ public struct PeripheralBatteryItem: Identifiable, Equatable, Codable, Sendable 
         self.isConnected = isConnected
         self.reportChangedAt = reportChangedAt
         self.lastSeenAt = lastSeenAt
+        self.firstSeenAt = firstSeenAt ?? lastSeenAt
     }
 }
 
@@ -703,7 +740,8 @@ public final class PeripheralBatteryCache: @unchecked Sendable {
                     batteryPercent: existing.batteryPercent,
                     isConnected: false,
                     reportChangedAt: existing.reportChangedAt,
-                    lastSeenAt: existing.lastSeenAt
+                    lastSeenAt: existing.lastSeenAt,
+                    firstSeenAt: existing.firstSeenAt ?? existing.lastSeenAt
                 )
             }
         }
@@ -729,7 +767,8 @@ public final class PeripheralBatteryCache: @unchecked Sendable {
                     batteryPercent: effectivePercent,
                     isConnected: true,
                     reportChangedAt: changedAt,
-                    lastSeenAt: now
+                    lastSeenAt: now,
+                    firstSeenAt: existing.firstSeenAt ?? existing.lastSeenAt
                 )
             } else {
                 // First time seeing this device: if it reports a battery percent we only know when we read it,
@@ -764,6 +803,13 @@ public enum BuiltInPowerReading: Equatable, Codable, Sendable {
     case batteryFlow(watts: Double, isCharging: Bool, adapterWatts: Int?)
     case unavailableOnDesktop
     case unavailable
+
+    static let idleThreshold = 0.25
+
+    public var isIdle: Bool {
+        guard case let .batteryFlow(watts, _, _) = self else { return false }
+        return abs(watts) <= Self.idleThreshold
+    }
 }
 
 public struct HomeAssistantPlugConfig: Equatable, Codable, Sendable {
@@ -1003,7 +1049,12 @@ public struct HardwareSnapshot: Equatable, Sendable {
         self.displays = displays
         self.ports = ports
         self.peripherals = peripherals
-        self.builtInPower = builtInPower
+        // A missing battery service alone cannot distinguish a desktop from a laptop.
+        if builtInPower == .unavailableOnDesktop && (macFormFactor == .macBook || macFormFactor == .macDesktop) {
+            self.builtInPower = .unavailable
+        } else {
+            self.builtInPower = builtInPower
+        }
         self.externalPlug = externalPlug
         self.macModelLabel = macModelLabel
         self.macSymbolName = macSymbolName
@@ -1141,7 +1192,10 @@ public enum DiagnosticVerdictEngine {
         }
 
         // Priority 4: Fresh low peripheral battery (<= 15%, connected).
-        if let low = hardware.peripherals.first(where: { $0.isConnected && ($0.batteryPercent ?? 100) <= 15 }) {
+        if now.timeIntervalSince(hardware.capturedAt) < 600,
+           let low = hardware.peripherals.first(where: {
+               $0.hasFreshBattery(at: now) && ($0.batteryPercent ?? 100) <= 15
+           }) {
             if let pct = low.batteryPercent {
                 return DiagnosticVerdict(
                     kind: .lowPeripheralBattery(deviceName: low.name, percent: pct),
@@ -1189,6 +1243,8 @@ public final class HardwareInspector: @unchecked Sendable {
 
     public static func resolveMacIdentity(model: String, hasBattery: Bool) -> (label: String, symbol: String, formFactor: MacFormFactor) {
         let lower = model.lowercased()
+        if lower.hasPrefix("macbookpro") { return ("MacBook Pro", "laptopcomputer", .macBook) }
+        if lower.hasPrefix("macbookair") { return ("MacBook Air", "laptopcomputer", .macBook) }
         if lower.contains("macbook") || hasBattery {
             return ("MacBook", "laptopcomputer", .macBook)
         }
@@ -1350,7 +1406,7 @@ public final class HardwareInspector: @unchecked Sendable {
             linksByDisplay[i] = link
         }
         // Legacy EDIDs can identify a panel but not a connector.
-        let legacyEDIDs = dpLinks.isEmpty && !external.isEmpty ? readIODisplayEDIDs() : []
+        let legacyEDIDs = linksByDisplay.count < external.count ? readIODisplayEDIDs() : []
         let legacyIndices = Self.matchDisplayLinks(identities, legacyEDIDs.map(DisplayIdentity.fromEDID))
         var legacyByDisplay: [Int: Data] = [:]
         for (index, match) in zip(external, legacyIndices) {
@@ -1772,6 +1828,10 @@ public final class HardwareInspector: @unchecked Sendable {
         defer { IOObjectRelease(service) }
 
         guard let props = readProperties(of: service) else { return .unavailable }
+        return Self.batteryReading(props)
+    }
+
+    static func batteryReading(_ props: [String: Any]) -> BuiltInPowerReading {
         let voltageMV = (props["Voltage"] as? NSNumber)?.intValue ?? 0
         guard voltageMV > 0 else {
             // Desktop Macs (Mac mini / Studio / Mac Pro) expose AppleSmartBattery stub with Voltage == 0.
@@ -1784,10 +1844,13 @@ public final class HardwareInspector: @unchecked Sendable {
         let adapterWatts = (adapterDetails?["Watts"] as? NSNumber)?.intValue
 
         guard let amperageMA else { return .unavailable }
-        let signedWatts = Double(voltageMV) * Double(amperageMA) / 1_000_000.0
-        let isCharging = signedWatts > 0.25
+        // NSNumber.int64Value already reinterprets unsigned 64-bit two's complement.
+        let current = UInt32(exactly: amperageMA).map { Int64(Int32(bitPattern: $0)) } ?? amperageMA
+        let signedWatts = Double(voltageMV) * Double(current) / 1_000_000.0
+        guard abs(signedWatts) <= 500 else { return .unavailable }
+        let isCharging = signedWatts > BuiltInPowerReading.idleThreshold
         return .batteryFlow(
-            watts: (abs(signedWatts) * 10.0).rounded() / 10.0,
+            watts: abs(signedWatts),
             isCharging: isCharging,
             adapterWatts: (adapterWatts ?? 0) > 0 ? adapterWatts : nil
         )

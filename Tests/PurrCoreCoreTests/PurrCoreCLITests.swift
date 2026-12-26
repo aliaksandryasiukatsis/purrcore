@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import PurrCoreCore
@@ -182,16 +183,39 @@ final class PurrCoreCLITests: XCTestCase {
         XCTAssertEqual(try cli(["task", "begin", "--json"]).status, 2)
     }
 
-    func testServicesJSONShowsOnlyCheckoutSuffixForLocalListener() throws {
+    private func stopListeners(_ listeners: [Process], exits: DispatchGroup) {
+        for listener in listeners where listener.isRunning { listener.terminate() }
+        if exits.wait(timeout: .now() + 2) == .timedOut {
+            for listener in listeners where listener.isRunning { kill(listener.processIdentifier, SIGKILL) }
+            XCTAssertEqual(exits.wait(timeout: .now() + 1), .success)
+        }
+    }
+
+    private func listeningOnLoopback(_ pid: pid_t) -> Bool {
+        let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard bytes > 0 else { return false }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        var fds = Array(repeating: proc_fdinfo(), count: Int(bytes) / stride + 8)
+        let count = fds.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard count > 0 else { return false }
+        return fds.prefix(Int(count) / stride).contains { fd in
+            guard fd.proc_fdtype == PROX_FDTYPE_SOCKET else { return false }
+            var info = socket_fdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: info))
+            guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size else { return false }
+            return NetworkServicesInspector.nativeSocket(info.psi, tcp: true, udp: false)?.endpoint.host == "127.0.0.1"
+        }
+    }
+
+    func testServicesJSONShowsOnlyCheckoutSuffixForLocalListener() async throws {
+        let clock = ContinuousClock()
         let root = URL(fileURLWithPath: "/tmp").appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         var listeners = [Process]()
-        defer {
-            for listener in listeners {
-                if listener.isRunning { listener.terminate() }
-                listener.waitUntilExit()
-            }
-        }
+        let exits = DispatchGroup()
+        defer { stopListeners(listeners, exits: exits) }
         for path in ["work/feature-a/backend", "tokens/R7qDm2sP9zLk4wVx8bNt5Q/api"] {
             let directory = root.appendingPathComponent("Users/fixtureuser/" + path)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -201,8 +225,20 @@ final class PurrCoreCLITests: XCTestCase {
             listener.arguments = ["-l", "-k", "127.0.0.1", "0"]
             listener.standardInput = Pipe()
             listener.standardOutput = FileHandle.nullDevice
-            try listener.run()
+            exits.enter()
+            listener.terminationHandler = { _ in exits.leave() }
+            do { try listener.run() } catch {
+                exits.leave()
+                throw error
+            }
             listeners.append(listener)
+        }
+        let deadline = clock.now + .seconds(5)
+        while true {
+            guard listeners.allSatisfy({ $0.isRunning }) else { return XCTFail("nc exited before LISTEN") }
+            if listeners.allSatisfy({ listeningOnLoopback($0.processIdentifier) }) { break }
+            guard clock.now < deadline else { return XCTFail("Timed out waiting for both loopback listeners") }
+            try await clock.sleep(until: min(deadline, clock.now + .milliseconds(20)))
         }
         let result = try cli(["services", "--json"])
         XCTAssertEqual(result.status, 0)

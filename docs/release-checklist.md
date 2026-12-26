@@ -1,9 +1,9 @@
-# Before a stable binary release — PurrCore v0.9.1 (build 23)
+# Before a stable binary release — PurrCore v0.10.0 (build 26)
 
 ## Release candidate checks
 
 - [ ] Compare the packaged version, build and embedded commit with the intended source. Test both architectures on macOS 14+; run `swift test`, lint both string tables and check `git diff --check`.
-- [ ] Verify one arm64 CI artifact feeds the Ubuntu publisher. Check the current main SHA, archive SHA-256 and architecture. A stale manifest, bad digest or wrong embedded commit must not install. Distinguish a missing build from rejected metadata and unsupported architecture. Check timeout and error messages for private paths.
+- [ ] Verify both `arm64` and `x86_64` CI artifacts feed the Ubuntu publisher (`latest-main.json` + `latest-main-x86_64.json`). Check the current main SHA, archive SHA-256, `AppIcon.icns`, and `lipo -archs` inside both bundles. A stale manifest, bad digest or wrong embedded commit must not install. Distinguish a missing build from rejected metadata and unsupported architecture. Check timeout and error messages for private paths.
 - [ ] Compare two checkouts serving different ports in Services and `purrcorectl services --json`. Inspect short labels, not home paths, credentials, command lines or hostnames. Check that split IPv4/IPv6 owners and incomplete scans offer no ambiguous browser action. Test opt-in traffic and `hardware --json`.
 - [ ] On an external SSD with multiple mounted volumes, open a file, check **Who holds this disk?**, close it, and check again. Try unplugging and a failed volume probe; an incomplete inventory must not read as zero owners. No filenames, eject actions or automatic holder scans.
 - [ ] From both process menus, watch a short nonzero exit, replace and cancel watches, and test allowed, pending and denied notifications in the app. Check neutral exit wording, VoiceOver and Reduce Motion.
